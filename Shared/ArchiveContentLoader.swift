@@ -1,6 +1,34 @@
 import Foundation
 
 enum ArchiveContentLoader {
+    private static var listingNeedsPasswordURL: URL?
+    private static var unsupportedDMGURL: URL?
+
+    static func clearListingIssues() {
+        listingNeedsPasswordURL = nil
+        unsupportedDMGURL = nil
+    }
+
+    static func listingNeedsPassword(for url: URL) -> Bool {
+        listingNeedsPasswordURL?.standardizedFileURL == url.standardizedFileURL
+    }
+
+    static func listingIsUnsupportedDMG(for url: URL) -> Bool {
+        unsupportedDMGURL?.standardizedFileURL == url.standardizedFileURL
+    }
+
+    static func invalidateListingCache(for url: URL) {
+        let cacheKey = url.standardizedFileURL.path
+        listingCacheLock.lock()
+        listingCache.removeValue(forKey: cacheKey)
+        listingCacheLock.unlock()
+        clearListingIssues()
+    }
+
+    fileprivate static func markPasswordRequired(for url: URL) {
+        listingNeedsPasswordURL = url
+    }
+
     private struct ListingEntry {
         let path: String
         let size: Int64?
@@ -24,6 +52,7 @@ enum ArchiveContentLoader {
     }
 
     static func loadContents(of archiveURL: URL) -> [FileItem] {
+        clearListingIssues()
         let entries = listArchiveEntries(in: archiveURL)
         guard !entries.isEmpty else { return [] }
 
@@ -31,41 +60,40 @@ enum ArchiveContentLoader {
         let paths = entries.map(\.path)
 
         let rollup = rollupFolders(entries)
+        let items: [FileItem]
         if let rootPrefix = singleRootFolderPrefix(in: paths) {
-            return FolderContentLoader.sorted(
-                buildChildItems(
-                    from: paths,
-                    archiveURL: archiveURL,
-                    relativePath: rootPrefix,
-                    metadata: metadata,
-                    rollup: rollup
-                )
+            items = buildChildItems(
+                from: paths,
+                archiveURL: archiveURL,
+                relativePath: rootPrefix,
+                metadata: metadata,
+                rollup: rollup
             )
-        }
-
-        return FolderContentLoader.sorted(
-            buildTopLevelItems(
+        } else {
+            items = buildTopLevelItems(
                 from: paths,
                 archiveURL: archiveURL,
                 metadata: metadata,
                 rollup: rollup
             )
-        )
+        }
+
+        return PartialListingStore.makePage(fullListing: items, context: .archiveRoot(archiveURL))
     }
 
     static func loadChildren(in archiveURL: URL, relativePath: String) -> [FileItem] {
         let entries = listArchiveEntries(in: archiveURL)
         let metadata = metadataLookup(for: entries)
         let rollup = rollupFolders(entries)
-        return FolderContentLoader.sorted(
-            buildChildItems(
-                from: entries.map(\.path),
-                archiveURL: archiveURL,
-                relativePath: relativePath,
-                metadata: metadata,
-                rollup: rollup
-            )
+        let items = buildChildItems(
+            from: entries.map(\.path),
+            archiveURL: archiveURL,
+            relativePath: relativePath,
+            metadata: metadata,
+            rollup: rollup
         )
+        let context = PartialListingContext.archiveFolder(archive: archiveURL, relativePath: relativePath)
+        return PartialListingStore.makePage(fullListing: items, context: context)
     }
 
     static func extractEntryData(from archiveURL: URL, path: String) -> Data? {
@@ -76,9 +104,10 @@ enum ArchiveContentLoader {
             return TarEntryExtractor.extract(from: archiveURL, path: path)
         case .gzipSingle:
             return GzipExtractor.extract(from: archiveURL)
-        case .sevenZip, .rar:
+        case .sevenZip, .rar, .iso, .dmg:
             guard let tool = ExternalArchiveTool.sevenZipExecutable else { return nil }
-            return SevenZipEntryExtractor.extract(from: archiveURL, path: path, tool: tool)
+            let password = ArchivePasswordSession.password(for: archiveURL)
+            return SevenZipEntryExtractor.extract(from: archiveURL, path: path, tool: tool, password: password)
         case .unsupported:
             return nil
         }
@@ -108,6 +137,23 @@ enum ArchiveContentLoader {
             preferUserAccessibleLocation: true,
             adjacentTo: archiveURL
         )
+    }
+
+    /// Writes a single archive entry to an on-disk location, creating parent folders when needed.
+    @discardableResult
+    static func writeEntry(to destinationURL: URL, from archiveURL: URL, path: String) -> Bool {
+        guard let data = extractEntryData(from: archiveURL, path: path) else { return false }
+        let directory = destinationURL.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                try FileManager.default.removeItem(at: destinationURL)
+            }
+            try data.write(to: destinationURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     private static func writeExtractedData(
@@ -178,6 +224,8 @@ enum ArchiveContentLoader {
         case gzipSingle
         case sevenZip
         case rar
+        case iso
+        case dmg
         case unsupported
     }
 
@@ -200,10 +248,18 @@ enum ArchiveContentLoader {
             return .tar
         case "xz" where path.hasSuffix(".tar.xz"):
             return .tar
+        case "zst" where path.hasSuffix(".tar.zst"):
+            return .tar
+        case "tzst":
+            return .tar
         case "7z":
             return .sevenZip
         case "rar":
             return .rar
+        case "iso":
+            return .iso
+        case "dmg":
+            return .dmg
         default:
             return .unsupported
         }
@@ -233,9 +289,21 @@ enum ArchiveContentLoader {
             entries = listTarEntries(in: archiveURL)
         case .gzipSingle:
             entries = [listingEntryWithoutMetadata(gzipSingleEntryName(for: archiveURL))]
-        case .sevenZip, .rar:
+        case .sevenZip, .rar, .iso:
             guard let tool = ExternalArchiveTool.sevenZipExecutable else { return [] }
-            entries = SevenZipEntryLister.listEntries(in: archiveURL, tool: tool).map(listingEntryWithoutMetadata)
+            let password = ArchivePasswordSession.password(for: archiveURL)
+            entries = SevenZipEntryLister.listEntries(in: archiveURL, tool: tool, password: password)
+                .map(listingEntryWithoutMetadata)
+        case .dmg:
+            guard let tool = ExternalArchiveTool.sevenZipExecutable else {
+                unsupportedDMGURL = archiveURL
+                return []
+            }
+            let listed = SevenZipEntryLister.listEntries(in: archiveURL, tool: tool, password: nil)
+            if listed.isEmpty {
+                unsupportedDMGURL = archiveURL
+            }
+            entries = listed.map(listingEntryWithoutMetadata)
         case .unsupported:
             return []
         }
@@ -253,6 +321,18 @@ enum ArchiveContentLoader {
 
     private static func listZipEntries(in archiveURL: URL) -> [ListingEntry] {
         if let data = ArchiveSandboxAccess.readData(from: archiveURL) {
+            if ZipArchiveReader.containsEncryptedEntries(in: data) {
+                if let password = ArchivePasswordSession.password(for: archiveURL),
+                   let tool = ExternalArchiveTool.sevenZipExecutable {
+                    let paths = SevenZipEntryLister.listEntries(in: archiveURL, tool: tool, password: password)
+                    if !paths.isEmpty {
+                        return paths.map(listingEntryWithoutMetadata)
+                    }
+                }
+                listingNeedsPasswordURL = archiveURL
+                return []
+            }
+
             let infos = ZipArchiveReader.listEntryInfos(in: data)
             if !infos.isEmpty {
                 return infos.map { info in
@@ -266,7 +346,23 @@ enum ArchiveContentLoader {
             }
         }
 
-        return ZipEntryLister.listEntries(in: archiveURL).map(listingEntryWithoutMetadata)
+        let paths = ZipEntryLister.listEntries(in: archiveURL)
+        if paths.isEmpty, looksLikeEncryptedZip(at: archiveURL) {
+            if let password = ArchivePasswordSession.password(for: archiveURL),
+               let tool = ExternalArchiveTool.sevenZipExecutable {
+                let secured = SevenZipEntryLister.listEntries(in: archiveURL, tool: tool, password: password)
+                if !secured.isEmpty {
+                    return secured.map(listingEntryWithoutMetadata)
+                }
+            }
+            listingNeedsPasswordURL = archiveURL
+        }
+        return paths.map(listingEntryWithoutMetadata)
+    }
+
+    private static func looksLikeEncryptedZip(at archiveURL: URL) -> Bool {
+        guard let data = ArchiveSandboxAccess.readData(from: archiveURL) else { return false }
+        return ZipArchiveReader.containsEncryptedEntries(in: data)
     }
 
     private static func listTarEntries(in archiveURL: URL) -> [ListingEntry] {
@@ -613,16 +709,26 @@ enum ZipEntryLister {
 private enum ZipEntryExtractor {
     static func extract(from zipURL: URL, path: String) -> Data? {
         if let data = ArchiveSandboxAccess.readData(from: zipURL),
+           !ZipArchiveReader.containsEncryptedEntries(in: data),
            let extracted = ZipArchiveReader.extractEntry(path: path, from: data) {
             return extracted
         }
 
+        if let password = ArchivePasswordSession.password(for: zipURL),
+           let tool = ExternalArchiveTool.sevenZipExecutable {
+            return SevenZipEntryExtractor.extract(from: zipURL, path: path, tool: tool, password: password)
+        }
+
         guard let localURL = ArchiveSandboxAccess.localReadableCopy(of: zipURL) else { return nil }
 
-        return ProcessRunner.run(
+        let extracted = ProcessRunner.run(
             executable: URL(fileURLWithPath: "/usr/bin/unzip"),
             arguments: ["-p", localURL.path, path]
         )
+        if extracted == nil, ZipArchiveReader.containsEncryptedEntries(in: ArchiveSandboxAccess.readData(from: zipURL) ?? Data()) {
+            ArchiveContentLoader.markPasswordRequired(for: zipURL)
+        }
+        return extracted
     }
 }
 
@@ -672,11 +778,15 @@ private enum GzipExtractor {
 }
 
 private enum SevenZipEntryLister {
-    static func listEntries(in archiveURL: URL, tool: URL) -> [String] {
+    static func listEntries(in archiveURL: URL, tool: URL, password: String?) -> [String] {
         guard let localURL = ArchiveSandboxAccess.localReadableCopy(of: archiveURL) else { return [] }
+        var arguments = ["l", "-slt", localURL.path]
+        if let password, !password.isEmpty {
+            arguments.insert("-p\(password)", at: 1)
+        }
         let lines = ProcessRunner.runLines(
             executable: tool,
-            arguments: ["l", "-slt", localURL.path]
+            arguments: arguments
         )
 
         var entries: [String] = []
@@ -692,11 +802,15 @@ private enum SevenZipEntryLister {
 }
 
 private enum SevenZipEntryExtractor {
-    static func extract(from archiveURL: URL, path: String, tool: URL) -> Data? {
+    static func extract(from archiveURL: URL, path: String, tool: URL, password: String?) -> Data? {
         guard let localURL = ArchiveSandboxAccess.localReadableCopy(of: archiveURL) else { return nil }
+        var arguments = ["e", "-so", localURL.path, path]
+        if let password, !password.isEmpty {
+            arguments.insert("-p\(password)", at: 1)
+        }
         return ProcessRunner.run(
             executable: tool,
-            arguments: ["e", "-so", localURL.path, path]
+            arguments: arguments
         )
     }
 }

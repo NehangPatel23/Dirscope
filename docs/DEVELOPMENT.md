@@ -115,11 +115,12 @@ The script runs these steps in order:
 2. **Regenerate icons** from `scripts/icon-source.png` (skipped with `--skip-icons`, or when Pillow is missing)
 3. **Build** with `xcodebuild` → `DerivedData/Build/Products/Debug/Dirscope.app`
 4. **Bundle `7zz`** into app Resources when `Vendor/7zz/7zz` exists (or after `fetch-7zz.sh`)
-5. **Install** to `/Applications/Dirscope.app`
-6. **Sync legacy preferences** from `~/Library/Application Support/Dirscope/Preferences.plist` into the extension container (if present)
-7. **Reload Quick Look** (`qlmanage -r`)
-8. **Install LaunchAgent** `com.folderpreview.app.openhelper` → `Dirscope -backgroundOpenHelper` at login
-9. **Open the app** (skipped with `--no-open`)
+5. **Re-sign** nested `7zz`, the appex, and the app (ad-hoc), then `codesign --verify --deep --strict`
+6. **Install** to `/Applications/Dirscope.app`, clear xattrs, **re-sign again**, and fail the install if verification fails
+7. **Sync legacy preferences** from `~/Library/Application Support/Dirscope/Preferences.plist` into the extension container (if present)
+8. **Register** `FolderPreviewExtension.appex` with PlugInKit and **reload Quick Look** (`qlmanage -r`)
+9. **Install LaunchAgent** `com.folderpreview.app.openhelper` → `open -na Dirscope.app --args -backgroundOpenHelper` at login
+10. **Open the app** (skipped with `--no-open`)
 
 Fast iteration:
 
@@ -185,7 +186,7 @@ post Darwin notify  ──────────────► LaunchAgent wa
                                    NSWorkspace.open(staged file)
 ```
 
-**LaunchAgent:** `com.folderpreview.app.openhelper` — installed by `install-app.sh`, runs `Dirscope -backgroundOpenHelper` at login.
+**LaunchAgent:** `com.folderpreview.app.openhelper` — installed by `install-app.sh`, runs `/usr/bin/open -na /Applications/Dirscope.app --args -backgroundOpenHelper` at login (so Login Items show the app, not a raw exec).
 
 **Staging layout:**
 

@@ -14,6 +14,10 @@ final class FolderTreeModel {
 
     private var expandedIDs: Set<String> = []
     private var childrenByID: [String: [FileItem]] = [:]
+    private var nameFilter: String = ""
+    private var smartFilter: PreviewSmartFilter = .all
+    private var tagFilter: String = ""
+    private var duplicateItemIDs: Set<String>?
 
     private let maxExpandDepth = 7
 
@@ -22,6 +26,71 @@ final class FolderTreeModel {
         expandedIDs.removeAll()
         childrenByID.removeAll()
         rebuildDisplayRows()
+    }
+
+    /// Updates root listing while preserving expansion and loaded children (e.g. dimension backfill).
+    func replaceRootItems(_ items: [FileItem]) {
+        rootItems = items
+        rebuildDisplayRows()
+    }
+
+    /// Case-insensitive name substring filter. Empty string shows the full tree.
+    func setNameFilter(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != nameFilter else { return }
+        nameFilter = trimmed
+        rebuildDisplayRows()
+    }
+
+    func setSmartFilter(_ filter: PreviewSmartFilter) {
+        guard filter != smartFilter else { return }
+        smartFilter = filter
+        rebuildDisplayRows()
+    }
+
+    func setTagFilter(_ filter: String) {
+        guard filter != tagFilter else { return }
+        tagFilter = filter
+        rebuildDisplayRows()
+    }
+
+    func setDuplicateItemFilter(_ ids: Set<String>?) {
+        duplicateItemIDs = ids
+        if ids != nil {
+            expandedIDs.removeAll()
+            childrenByID.removeAll()
+        }
+        rebuildDisplayRows()
+    }
+
+    func updateItem(id: String, transform: (FileItem) -> FileItem) -> Bool {
+        var changed = false
+
+        func mapItems(_ items: [FileItem]) -> [FileItem] {
+            items.map { item in
+                if item.id == id {
+                    changed = true
+                    return transform(item)
+                }
+                return item
+            }
+        }
+
+        rootItems = mapItems(rootItems)
+        for key in Array(childrenByID.keys) {
+            childrenByID[key] = mapItems(childrenByID[key] ?? [])
+        }
+        if changed { rebuildDisplayRows() }
+        return changed
+    }
+
+    func collapseAll() {
+        expandedIDs.removeAll()
+        rebuildDisplayRows()
+    }
+
+    func children(for itemID: String) -> [FileItem]? {
+        childrenByID[itemID]
     }
 
     /// Expands containers that were loaded off the main thread.
@@ -49,7 +118,7 @@ final class FolderTreeModel {
         guard let parentRow = displayRows.firstIndex(where: { $0.item.id == itemID }) else { return nil }
 
         let row = displayRows[parentRow]
-        guard row.item.isContainer else { return nil }
+        guard row.item.isContainer, !row.item.isLoadMoreRow else { return nil }
 
         if expandedIDs.contains(itemID) {
             collapse(itemID: itemID)
@@ -80,6 +149,8 @@ final class FolderTreeModel {
         var result: [String: [FileItem]] = [:]
         for item in items where item.isContainer {
             let loaded = children(of: item)
+            let count = loaded.filter { !$0.isLoadMoreRow }.count
+            guard PartialListingStore.shouldPreloadExpansion(itemCount: count) else { continue }
             result[item.id] = loaded
             let nested = preloadedChildren(of: loaded, depth: depth + 1)
             for (id, value) in nested {
@@ -111,15 +182,43 @@ final class FolderTreeModel {
     }
 
     func applySort() {
-        rootItems = FolderContentLoader.sorted(rootItems)
+        rootItems = FolderContentLoader.sorted(rootItems.filter { !$0.isLoadMoreRow })
         for id in Array(childrenByID.keys) {
-            childrenByID[id] = FolderContentLoader.sorted(childrenByID[id] ?? [])
+            childrenByID[id] = FolderContentLoader.sorted(childrenByID[id]?.filter { !$0.isLoadMoreRow } ?? [])
         }
         rebuildDisplayRows()
     }
 
+    enum LoadMoreResult {
+        case childrenUpdated
+        case rootUpdated([FileItem])
+    }
+
+    func appendNextPage(forLoadMore item: FileItem) -> LoadMoreResult? {
+        guard let context = item.listingContext else { return nil }
+
+        switch context {
+        case .rootFolder, .archiveRoot:
+            rootItems = PartialListingStore.nextPage(context: context, current: rootItems)
+            rebuildDisplayRows()
+            return .rootUpdated(rootItems)
+        case .nestedFolder(let folderURL):
+            let key = folderURL.path
+            let current = childrenByID[key] ?? []
+            childrenByID[key] = PartialListingStore.nextPage(context: context, current: current)
+            rebuildDisplayRows()
+            return .childrenUpdated
+        case .archiveFolder(let archive, let relativePath):
+            let key = "\(archive.path)|\(relativePath)"
+            let current = childrenByID[key] ?? []
+            childrenByID[key] = PartialListingStore.nextPage(context: context, current: current)
+            rebuildDisplayRows()
+            return .childrenUpdated
+        }
+    }
+
     var allVisibleItems: [FileItem] {
-        displayRows.map(\.item)
+        displayRows.map(\.item).filter { !$0.isLoadMoreRow }
     }
 
     private func collapse(itemID: String) {
@@ -133,9 +232,36 @@ final class FolderTreeModel {
 
     private func rebuildDisplayRows() {
         var rows: [DisplayRow] = []
+        let filter = nameFilter
+
+        if let duplicateItemIDs {
+            for item in rootItems where duplicateItemIDs.contains(item.id) {
+                rows.append(DisplayRow(item: item, depth: 0, isExpanded: false))
+            }
+            displayRows = rows
+            return
+        }
+
+        func matchesSmartFilter(_ item: FileItem) -> Bool {
+            smartFilter.matches(item) && TagFilter.matches(item, filter: tagFilter)
+        }
+
+        func matches(_ item: FileItem) -> Bool {
+            guard matchesSmartFilter(item) else { return false }
+            guard !filter.isEmpty else { return true }
+            return item.name.range(of: filter, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+
+        func itemOrDescendantMatches(_ item: FileItem) -> Bool {
+            if matches(item) { return true }
+            guard item.isContainer, let children = childrenByID[item.id] else { return false }
+            return children.contains { itemOrDescendantMatches($0) }
+        }
 
         func appendItems(_ items: [FileItem], depth: Int) {
             for item in items {
+                if !filter.isEmpty && !itemOrDescendantMatches(item) && !item.isLoadMoreRow { continue }
+
                 let expanded = item.isContainer && expandedIDs.contains(item.id)
                 rows.append(DisplayRow(item: item, depth: depth, isExpanded: expanded))
 

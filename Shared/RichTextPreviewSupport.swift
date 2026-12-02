@@ -5,6 +5,12 @@ enum RichTextPreviewFormat: String {
     case markdown
     case html
     case svg
+    case csv
+    case parquet
+    case email
+    case plist
+    case sqlite
+    case chat
 
     static func format(for url: URL) -> RichTextPreviewFormat? {
         format(forFileName: url.lastPathComponent)
@@ -22,6 +28,16 @@ enum RichTextPreviewFormat: String {
                 return .html
             case "svg":
                 return .svg
+            case "csv", "tsv":
+                return .csv
+            case "parquet":
+                return .parquet
+            case "eml", "mbox", "msg":
+                return .email
+            case "plist":
+                return .plist
+            case "sqlite", "sqlite3", "db", "db3":
+                return .sqlite
             default:
                 break
             }
@@ -32,17 +48,76 @@ enum RichTextPreviewFormat: String {
 
     var sourceLabel: String {
         switch self {
-        case .markdown: return "Source"
+        case .markdown, .csv, .parquet, .email, .plist, .sqlite, .chat: return "Source"
         case .html, .svg: return "Source"
         }
     }
 
-    var renderedLabel: String { "Formatted" }
+    var renderedLabel: String {
+        switch self {
+        case .csv, .parquet, .sqlite: return "Table"
+        case .email, .plist, .chat: return "Formatted"
+        default: return "Formatted"
+        }
+    }
 }
 
 enum FilePreviewDisplayMode: Int {
     case source = 0
     case rendered = 1
+}
+
+enum FormattedPreviewHTML {
+  static let markdownPageCSS = """
+    body { font: 13px/1.45 -apple-system, BlinkMacSystemFont, sans-serif; margin: 16px 18px; color: #1d1d1f; }
+    pre { background: rgba(0,0,0,0.05); padding: 10px 12px; border-radius: 6px; overflow-x: auto; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+    img { max-width: 100%; height: auto; }
+    @media (prefers-color-scheme: dark) {
+      body { color: #f5f5f7; }
+      pre { background: rgba(255,255,255,0.08); }
+    }
+    """
+
+    static func wrapHTMLBody(_ body: String) -> String {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().contains("<html") {
+            return trimmed
+        }
+        return """
+        <!DOCTYPE html>
+        <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+        <style>\(markdownPageCSS)</style></head><body>\(trimmed)</body></html>
+        """
+    }
+
+    static func htmlDocument(fromMarkdown source: String) -> String? {
+        guard let markdown = try? NSAttributedString(
+            markdown: Data(source.utf8),
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .full)
+        ) else {
+            return nil
+        }
+        let range = NSRange(location: 0, length: markdown.length)
+        guard let htmlData = try? markdown.data(
+            from: range,
+            documentAttributes: [.documentType: NSAttributedString.DocumentType.html]
+        ), let fragment = String(data: htmlData, encoding: .utf8) else {
+            return wrapHTMLBody("<pre>\(escapeHTML(source))</pre>")
+        }
+        return wrapHTMLBody(fragment)
+    }
+
+    static func htmlDocument(fromHTML source: String) -> String {
+        wrapHTMLBody(source)
+    }
+
+    private static func escapeHTML(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
 }
 
 enum RichTextPreviewRenderer {
@@ -256,13 +331,27 @@ enum RichTextPreviewRenderer {
 // MARK: - Source highlighting
 
 enum SourceSyntaxHighlighter {
+    static func resolvedAppearance(_ appearance: NSAppearance) -> NSAppearance {
+        switch PreviewSettings.syntaxTheme {
+        case .auto:
+            return appearance
+        case .light:
+            return NSAppearance(named: .aqua) ?? appearance
+        case .dark:
+            return NSAppearance(named: .darkAqua) ?? appearance
+        }
+    }
+
     static func foregroundColor(for appearance: NSAppearance) -> NSColor {
-        SyntaxPalette.resolved(for: appearance).text
+        SyntaxPalette.resolved(for: resolvedAppearance(appearance)).text
     }
 
     static func highlight(_ source: String, fileName: String, appearance: NSAppearance) -> NSAttributedString {
         let language = SourceLanguage.detect(fileName: fileName)
-        let colors = SyntaxPalette.resolved(for: appearance)
+        let colors = SyntaxPalette.resolved(for: resolvedAppearance(appearance))
+        if language == .unifiedDiff {
+            return highlightUnifiedDiff(source, colors: colors)
+        }
         let base: [NSAttributedString.Key: Any] = [
             .font: PreviewTheme.sourceEditorFont,
             .foregroundColor: colors.text
@@ -277,6 +366,11 @@ enum SourceSyntaxHighlighter {
         var colorNextIdentifierAsKeyword = false
 
         while index < text.length {
+            if language == .markdown {
+                index = paintMarkdown(text, into: result, from: index, colors: colors)
+                continue
+            }
+
             if language == .html || language == .xml {
                 index = paintMarkup(
                     text,
@@ -314,6 +408,14 @@ enum SourceSyntaxHighlighter {
                 continue
             }
 
+            if language.usesSQLDashComments, scalar == 45, index + 1 < text.length, text.character(at: index + 1) == 45 { // --
+                let upper = lineEnd(text, from: index)
+                paint(result, index..<upper, colors.comment)
+                colorNextIdentifierAsKeyword = false
+                index = upper
+                continue
+            }
+
             if language == .swift, scalar == 35, index + 1 < text.length, isIdentStart(text.character(at: index + 1)) {
                 var upper = index + 2
                 while upper < text.length, isIdentPart(text.character(at: upper)) {
@@ -341,6 +443,18 @@ enum SourceSyntaxHighlighter {
                 inBlockComment = end == nil
                 index = upper
                 continue
+            }
+
+            if language == .python, index + 2 < text.length {
+                let next = text.character(at: index + 1)
+                let third = text.character(at: index + 2)
+                if scalar == next, scalar == third, scalar == 34 || scalar == 39 {
+                    let upper = endOfTripleQuotedString(text, from: index, delimiter: scalar)
+                    paint(result, index..<upper, colors.string)
+                    colorNextIdentifierAsKeyword = false
+                    index = upper
+                    continue
+                }
             }
 
             if scalar == 34 || scalar == 39 || scalar == 96 { // " ' `
@@ -403,6 +517,64 @@ enum SourceSyntaxHighlighter {
         }
 
         return result
+    }
+
+    private static func highlightUnifiedDiff(_ source: String, colors: SyntaxColors) -> NSAttributedString {
+        let font = PreviewTheme.sourceEditorFont
+        let parts = NSMutableAttributedString()
+        let lines = source.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        for (index, segment) in lines.enumerated() {
+            let line = String(segment)
+            let color: NSColor
+            if line.hasPrefix("+++") || line.hasPrefix("---") {
+                color = colors.keyword
+            } else if line.hasPrefix("@@") {
+                color = colors.type
+            } else if line.hasPrefix("+") {
+                color = NSColor.systemGreen
+            } else if line.hasPrefix("-") {
+                color = NSColor.systemRed
+            } else if line.hasPrefix("diff ") || line.hasPrefix("index ") {
+                color = colors.comment
+            } else {
+                color = colors.text
+            }
+            if index > 0 {
+                parts.append(NSAttributedString(string: "\n", attributes: [.font: font, .foregroundColor: color]))
+            }
+            parts.append(NSAttributedString(string: line, attributes: [.font: font, .foregroundColor: color]))
+        }
+        return parts
+    }
+
+    private static func paintMarkdown(
+        _ text: NSString,
+        into result: NSMutableAttributedString,
+        from index: Int,
+        colors: SyntaxColors
+    ) -> Int {
+        let scalar = text.character(at: index)
+
+        if scalar == 96 { // `
+            var end = index + 1
+            while end < text.length, text.character(at: end) != 96 {
+                if text.character(at: end) == 10 || text.character(at: end) == 13 { break }
+                end += 1
+            }
+            if end < text.length, text.character(at: end) == 96 {
+                end += 1
+                paint(result, index..<end, colors.string)
+                return end
+            }
+        }
+
+        if scalar == 35 { // #
+            let upper = lineEnd(text, from: index)
+            paint(result, index..<upper, colors.comment)
+            return upper
+        }
+
+        return index + 1
     }
 
     private static func paintMarkup(
@@ -482,7 +654,7 @@ enum SourceSyntaxHighlighter {
         colors: SyntaxColors,
         followedByCall: Bool
     ) -> NSColor? {
-        if language.keywords.contains(word) { return colors.keyword }
+        if language.keywords.contains(word) || language.keywords.contains(word.lowercased()) { return colors.keyword }
         if followedByCall { return colors.member }
         if let first = word.unicodeScalars.first, CharacterSet.uppercaseLetters.contains(first) {
             return colors.type
@@ -521,7 +693,21 @@ enum SourceSyntaxHighlighter {
                 continue
             }
             if ch == delimiter { return cursor + 1 }
-            if ch == 10 || ch == 13 { return cursor }
+            if delimiter != 96, ch == 10 || ch == 13 { return cursor }
+            cursor += 1
+        }
+        return text.length
+    }
+
+    private static func endOfTripleQuotedString(_ text: NSString, from index: Int, delimiter: unichar) -> Int {
+        var cursor = index + 3
+        while cursor < text.length {
+            if text.character(at: cursor) == delimiter,
+               cursor + 2 < text.length,
+               text.character(at: cursor + 1) == delimiter,
+               text.character(at: cursor + 2) == delimiter {
+                return cursor + 3
+            }
             cursor += 1
         }
         return text.length
@@ -539,7 +725,10 @@ enum SourceSyntaxHighlighter {
 
     private static func isDigit(_ value: unichar) -> Bool { value >= 48 && value <= 57 }
     private static func isNumberPart(_ value: unichar) -> Bool {
-        isDigit(value) || value == 46 || value == 95 || (value >= 65 && value <= 70) || (value >= 97 && value <= 102) || value == 120 || value == 88
+        isDigit(value) || value == 46 || value == 95
+            || (value >= 65 && value <= 70) || (value >= 97 && value <= 102)
+            || value == 120 || value == 88 || value == 101 || value == 69
+            || value == 43 || value == 45
     }
     private static func isIdentStart(_ value: unichar) -> Bool {
         (value >= 65 && value <= 90) || (value >= 97 && value <= 122) || value == 95 || value == 36
@@ -563,13 +752,25 @@ private enum SourceLanguage {
     case yaml
     case html
     case xml
+    case dart
+    case lua
+    case sql
+    case toml
+    case dockerfile
+    case makefile
+    case unifiedDiff
+    case markdown
     case generic
 
     var usesHashComments: Bool {
         switch self {
-        case .shell, .python, .ruby, .yaml: return true
+        case .shell, .python, .ruby, .yaml, .dockerfile, .toml: return true
         default: return false
         }
+    }
+
+    var usesSQLDashComments: Bool {
+        self == .sql
     }
 
     var keywords: Set<String> {
@@ -639,17 +840,57 @@ private enum SourceLanguage {
                 "trait", "true", "try", "use", "var", "while", "yield"
             ]
         case .json:
-            return ["true", "false", "null"]
+            return [
+                "true", "false", "null",
+                "cell_type", "nbformat", "nbformat_minor", "metadata",
+                "execution_count", "outputs", "source", "cells"
+            ]
         case .css:
             return ["important"]
         case .shell:
             return ["if", "then", "else", "elif", "fi", "for", "while", "do", "done", "case", "esac", "function", "return", "in", "echo", "export", "local"]
-        case .html, .xml, .yaml, .generic:
+        case .dart:
+            return [
+                "abstract", "as", "assert", "async", "await", "break", "case", "catch", "class", "const",
+                "continue", "covariant", "default", "defer", "do", "dynamic", "else", "enum", "export",
+                "extends", "extension", "external", "factory", "false", "final", "finally", "for", "Function",
+                "get", "hide", "if", "implements", "import", "in", "interface", "is", "late", "library",
+                "mixin", "new", "null", "on", "operator", "part", "required", "rethrow", "return", "set",
+                "show", "static", "super", "switch", "sync", "this", "throw", "true", "try", "typedef",
+                "var", "void", "while", "with", "yield"
+            ]
+        case .lua:
+            return [
+                "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "goto", "if",
+                "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while"
+            ]
+        case .sql:
+            return [
+                "select", "from", "where", "join", "inner", "outer", "left", "right", "on", "group", "by",
+                "order", "having", "limit", "offset", "insert", "into", "values", "update", "set", "delete",
+                "create", "table", "index", "view", "drop", "alter", "primary", "key", "foreign", "references",
+                "distinct", "as", "and", "or", "not", "null", "true", "false", "union", "all", "case", "when",
+                "then", "else", "end", "exists", "between", "like", "in", "is"
+            ]
+        case .toml:
+            return ["true", "false"]
+        case .dockerfile, .makefile:
+            return ["FROM", "RUN", "CMD", "LABEL", "EXPOSE", "ENV", "ADD", "COPY", "ENTRYPOINT", "VOLUME",
+                    "USER", "WORKDIR", "ARG", "ONBUILD", "STOPSIGNAL", "HEALTHCHECK", "SHELL", "ifeq",
+                    "ifneq", "else", "endif", "include", "define", "endef"]
+        case .html, .xml, .yaml, .markdown, .generic, .unifiedDiff:
             return []
         }
     }
 
     static func detect(fileName: String) -> SourceLanguage {
+        let baseName = fileName.lowercased()
+        if baseName == "dockerfile" || baseName.hasPrefix("dockerfile.") {
+            return .dockerfile
+        }
+        if baseName == "makefile" || baseName == "gnumakefile" || baseName.hasSuffix(".mk") {
+            return .makefile
+        }
         switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {
         case "swift":
             return .swift
@@ -667,8 +908,10 @@ private enum SourceLanguage {
             return .ruby
         case "php":
             return .php
-        case "json", "jsonc", "json5":
+        case "json", "jsonc", "json5", "ipynb":
             return .json
+        case "md", "markdown":
+            return .markdown
         case "css", "scss", "sass", "less":
             return .css
         case "sh", "bash", "zsh", "fish":
@@ -679,6 +922,16 @@ private enum SourceLanguage {
             return .html
         case "xml", "plist", "xib", "storyboard":
             return .xml
+        case "dart":
+            return .dart
+        case "lua":
+            return .lua
+        case "sql", "psql", "mysql":
+            return .sql
+        case "toml":
+            return .toml
+        case "patch", "diff":
+            return .unifiedDiff
         default:
             return .generic
         }

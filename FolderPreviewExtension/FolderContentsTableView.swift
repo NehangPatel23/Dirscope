@@ -29,6 +29,17 @@ final class FolderContentsTableView: NSTableView {
     var onSortColumn: ((PreviewColumn) -> Void)?
     var onRowCountChanged: ((Int) -> Void)?
     var onItemSelected: ((FileItem?) -> Void)?
+    var onItemsSelected: (([FileItem]) -> Void)?
+    var gitStatusProvider: ((FileItem) -> GitEntryStatus?)?
+    var onRootItemsUpdated: (([FileItem]) -> Void)?
+    var onArchivePasswordNeeded: ((URL) -> Void)?
+    var onFolderExpanded: ((FileItem) -> Void)?
+    weak var contextMenuTarget: AnyObject?
+    var contextExtractAction: Selector?
+    var contextCopySHA256Action: Selector?
+    var contextCompressZipAction: Selector?
+    var contextFindDuplicatesAction: Selector?
+    private var listingGenerationProvider: (() -> Int)?
 
     private let header = PreviewTableHeaderView()
     private var expansionToken = UUID()
@@ -53,6 +64,109 @@ final class FolderContentsTableView: NSTableView {
         preloadExpansionIfNeeded(token: expansionToken)
     }
 
+    func replaceRootItems(_ items: [FileItem]) {
+        treeModel.replaceRootItems(items)
+        reloadData()
+        onRowCountChanged?(treeModel.displayRows.count)
+    }
+
+    func setNameFilter(_ query: String) {
+        treeModel.setNameFilter(query)
+        reloadData()
+        onRowCountChanged?(treeModel.displayRows.count)
+        if let scrollView = enclosingScrollView {
+            NotificationCenter.default.post(name: NSView.frameDidChangeNotification, object: scrollView.contentView)
+        }
+    }
+
+    func setSmartFilter(_ filter: PreviewSmartFilter) {
+        treeModel.setSmartFilter(filter)
+        reloadData()
+        onRowCountChanged?(treeModel.displayRows.count)
+        if let scrollView = enclosingScrollView {
+            NotificationCenter.default.post(name: NSView.frameDidChangeNotification, object: scrollView.contentView)
+        }
+    }
+
+    func setTagFilter(_ filter: String) {
+        treeModel.setTagFilter(filter)
+        reloadData()
+        onRowCountChanged?(treeModel.displayRows.count)
+        if let scrollView = enclosingScrollView {
+            NotificationCenter.default.post(name: NSView.frameDidChangeNotification, object: scrollView.contentView)
+        }
+    }
+
+    func setDuplicateItemFilter(_ ids: Set<String>?) {
+        treeModel.setDuplicateItemFilter(ids)
+        reloadData()
+        onRowCountChanged?(treeModel.displayRows.count)
+    }
+
+    func clearDuplicateItemFilter() {
+        setDuplicateItemFilter(nil)
+    }
+
+    func setListingGenerationProvider(_ provider: @escaping () -> Int) {
+        listingGenerationProvider = provider
+    }
+
+    func updateItemSize(id: String, size: Int64) {
+        _ = treeModel.updateItem(id: id) { $0.withUpdatedSize(size, pending: false) }
+        reloadData()
+    }
+
+    func markFolderSizePending(for items: [FileItem]) {
+        var changed = false
+        for item in items where item.isDirectory && !item.isArchiveEntry {
+            let updated = treeModel.updateItem(id: item.id) {
+                $0.withUpdatedSize(nil, pending: true)
+            }
+            if updated { changed = true }
+        }
+        if changed { reloadData() }
+    }
+
+    func navigateToPreviewRoot() {
+        treeModel.collapseAll()
+        reloadAfterTreeChange()
+    }
+
+    func navigateToFolder(_ url: URL, previewRoot: URL) {
+        let target = url.standardizedFileURL
+        let root = previewRoot.standardizedFileURL
+        if target == root {
+            navigateToPreviewRoot()
+            return
+        }
+        guard target.path.hasPrefix(root.path + "/") else { return }
+
+        treeModel.collapseAll()
+        let relative = String(target.path.dropFirst(root.path.count + 1))
+        let components = relative.split(separator: "/").map(String.init)
+        expandPathComponents(components)
+        reloadAfterTreeChange()
+    }
+
+    private func expandPathComponents(_ components: [String]) {
+        guard !components.isEmpty else { return }
+        var currentItems = treeModel.rootItems
+        var lastItemID: String?
+        for name in components {
+            guard let item = currentItems.first(where: { $0.name == name && $0.isContainer && !$0.isLoadMoreRow }) else { return }
+            if !treeModel.isExpanded(item.id) {
+                let children = FolderTreeModel.children(of: item)
+                treeModel.completeExpansion(of: item.id, children: children)
+            }
+            lastItemID = item.id
+            currentItems = treeModel.children(for: item.id) ?? []
+        }
+        if let lastItemID, let row = treeModel.displayRows.firstIndex(where: { $0.item.id == lastItemID }) {
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            scrollRowToVisible(row)
+        }
+    }
+
     func applySort() {
         treeModel.applySort()
         reloadData()
@@ -60,6 +174,26 @@ final class FolderContentsTableView: NSTableView {
 
     func visibleItemsForSummary() -> [FileItem] {
         treeModel.allVisibleItems
+    }
+
+    var selectedItem: FileItem? {
+        selectedItems.last
+    }
+
+    var selectedItems: [FileItem] {
+        selectedRowIndexes.compactMap { row in
+            guard treeModel.displayRows.indices.contains(row) else { return nil }
+            return treeModel.displayRows[row].item
+        }
+    }
+
+    func isExpanded(atRow row: Int) -> Bool {
+        guard treeModel.displayRows.indices.contains(row) else { return false }
+        return treeModel.displayRows[row].isExpanded
+    }
+
+    func toggleExpansion(atRow row: Int) {
+        toggleFolder(atRow: row)
     }
 
     func reloadColumnLayout() {
@@ -119,6 +253,22 @@ final class FolderContentsTableView: NSTableView {
             menu.addItem(item)
         }
 
+        menu.addItem(.separator())
+        let presets = NSMenuItem(title: "Presets", action: nil, keyEquivalent: "")
+        let presetsMenu = NSMenu(title: "Presets")
+        for preset in ColumnPreset.allCases {
+            let item = NSMenuItem(
+                title: preset.title,
+                action: #selector(applyPreset(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = preset.rawValue
+            presetsMenu.addItem(item)
+        }
+        presets.submenu = presetsMenu
+        menu.addItem(presets)
+
         return menu
     }
 
@@ -128,12 +278,19 @@ final class FolderContentsTableView: NSTableView {
         reloadColumnLayout()
     }
 
+    @objc private func applyPreset(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let preset = ColumnPreset(rawValue: raw) else { return }
+        PreviewSettings.applyColumnPreset(preset)
+        reloadColumnLayout()
+    }
+
     private func configure() {
         headerView = header
         header.columnMenuProvider = { [weak self] in self?.makeColumnMenu() }
 
         style = .plain
-        allowsMultipleSelection = false
+        allowsMultipleSelection = true
         usesAlternatingRowBackgroundColors = false
         gridStyleMask = []
         intercellSpacing = NSSize(width: 8, height: 2)
@@ -147,6 +304,7 @@ final class FolderContentsTableView: NSTableView {
         delegate = self
         target = self
         doubleAction = #selector(handleDoubleClick(_:))
+        registerForDraggedTypes(FileItemDragSupport.draggedTypes)
         reloadColumnLayout()
         applyStyle()
     }
@@ -171,6 +329,8 @@ final class FolderContentsTableView: NSTableView {
     private func preloadExpansionIfNeeded(token: UUID) {
         guard PreviewSettings.expandChildFolders else { return }
         let roots = treeModel.rootItems
+        let rootCount = roots.filter { !$0.isLoadMoreRow }.count
+        guard PartialListingStore.shouldPreloadExpansion(itemCount: rootCount) else { return }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let children = FolderTreeModel.preloadedChildren(of: roots)
             DispatchQueue.main.async {
@@ -209,6 +369,7 @@ final class FolderContentsTableView: NSTableView {
                     self.pendingExpansions[item.id] = nil
                     self.treeModel.completeExpansion(of: item.id, children: children)
                     self.reloadAfterTreeChange()
+                    self.onFolderExpanded?(item)
                 }
             }
         }
@@ -257,28 +418,62 @@ final class FolderContentsTableView: NSTableView {
         super.cursorUpdate(with: event)
     }
 
-    func moveSelection(vertically delta: Int) {
+    func selectFileItem(_ item: FileItem, extending: Bool = false) {
+        guard let row = treeModel.displayRows.firstIndex(where: { $0.item.id == item.id }) else { return }
+        if extending {
+            var rows = selectedRowIndexes
+            rows.insert(row)
+            selectRowIndexes(rows, byExtendingSelection: false)
+        } else {
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        scrollRowToVisible(row)
+        notifySelectionChanged()
+    }
+
+    func moveSelection(vertically delta: Int, extending: Bool = false) {
         let count = numberOfRows
         guard count > 0, delta != 0 else { return }
+        let anchor = extending ? selectedRow : (selectedRowIndexes.max() ?? selectedRow)
         let next: Int
-        if selectedRow < 0 {
+        if anchor < 0 {
             next = delta > 0 ? 0 : count - 1
         } else {
-            next = min(max(selectedRow + delta, 0), count - 1)
+            next = min(max(anchor + delta, 0), count - 1)
         }
-        guard next != selectedRow else { return }
-        selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
+        if extending {
+            var rows = selectedRowIndexes
+            rows.insert(next)
+            selectRowIndexes(rows, byExtendingSelection: false)
+        } else {
+            guard next != selectedRow else { return }
+            selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
+        }
         scrollRowToVisible(next)
+        notifySelectionChanged()
     }
 
     override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let extend = flags.contains(.shift)
         switch event.keyCode {
         case 126:
-            moveSelection(vertically: -1)
+            moveSelection(vertically: -1, extending: extend)
         case 125:
-            moveSelection(vertically: 1)
+            moveSelection(vertically: 1, extending: extend)
         default:
             super.keyDown(with: event)
+        }
+    }
+
+    private func notifySelectionChanged() {
+        let items = selectedItems
+        if items.isEmpty {
+            onItemSelected?(nil)
+            onItemsSelected?([])
+        } else {
+            onItemSelected?(items.last)
+            onItemsSelected?(items)
         }
     }
 
@@ -286,12 +481,128 @@ final class FolderContentsTableView: NSTableView {
         guard treeModel.displayRows.indices.contains(row) else { return }
         let item = treeModel.displayRows[row].item
 
-        if item.isArchiveEntry, item.isContainer {
+        if item.isLoadMoreRow {
+            handleLoadMore(item)
+            return
+        }
+
+        if item.isContainer {
             toggleFolder(atRow: row)
             return
         }
 
         FileItemLauncher.open(item)
+    }
+
+    private func handleLoadMore(_ item: FileItem) {
+        guard let result = treeModel.appendNextPage(forLoadMore: item) else { return }
+        switch result {
+        case .rootUpdated(let roots):
+            onRootItemsUpdated?(roots)
+        case .childrenUpdated:
+            break
+        }
+        reloadAfterTreeChange()
+    }
+
+    private var maxVisibleFileSize: Int64 {
+        treeModel.displayRows
+            .map(\.item)
+            .filter { !$0.isDirectory && !$0.isLoadMoreRow }
+            .compactMap(\.size)
+            .max() ?? 0
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        let row = self.row(at: point)
+        guard row >= 0, treeModel.displayRows.indices.contains(row) else { return nil }
+        selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        let item = treeModel.displayRows[row].item
+        let selection = selectedItems.isEmpty ? [item] : selectedItems
+        let menu = FileItemActions.makeContextMenu(
+            for: selection,
+            target: self,
+            copySelector: #selector(contextCopyPath),
+            revealSelector: #selector(contextReveal),
+            openSelector: #selector(contextOpen),
+            openWithSelector: #selector(contextOpenWith),
+            extractSelector: contextMenuTarget == nil ? nil : contextExtractAction,
+            openInTerminalSelector: #selector(contextOpenInTerminal),
+            openInEditorSelector: #selector(contextOpenInEditor)
+        )
+        if let target = contextMenuTarget, let extractAction = contextExtractAction {
+            for item in menu.items where item.title == "Extract…" {
+                item.target = target
+                item.action = extractAction
+            }
+        }
+        augmentContextMenu(menu, target: contextMenuTarget)
+        return menu
+    }
+
+    private func augmentContextMenu(_ menu: NSMenu, target: AnyObject?) {
+        if let action = contextCopySHA256Action, let host = target ?? contextMenuTarget {
+            let canHash = selectedItems.contains { !$0.isDirectory && !$0.isLoadMoreRow }
+            if canHash {
+                menu.addItem(.separator())
+                let item = NSMenuItem(title: "Copy SHA-256", action: action, keyEquivalent: "")
+                item.target = host
+                menu.addItem(item)
+            }
+        }
+        if let action = contextCompressZipAction, let host = target ?? contextMenuTarget {
+            let compressible = selectedItems.filter { !$0.isLoadMoreRow }
+            if !compressible.isEmpty {
+                menu.addItem(.separator())
+                let item = NSMenuItem(title: "Compress to Zip…", action: action, keyEquivalent: "")
+                item.target = host
+                menu.addItem(item)
+            }
+        }
+    }
+
+    @objc private func contextCopyPath() {
+        FileItemActions.copyPaths(for: selectedItems.isEmpty ? [] : selectedItems)
+    }
+
+    @objc private func contextReveal() {
+        _ = FileItemActions.revealOnDisk(items: selectedItems)
+    }
+
+    @objc private func contextOpen() {
+        let row = selectedRow
+        guard row >= 0 else { return }
+        openItem(atRow: row)
+    }
+
+    @objc private func contextOpenWith(_ sender: Any?) {
+        if let menuItem = sender as? NSMenuItem,
+           let bundleID = menuItem.representedObject as? String,
+           let item = selectedItem {
+            FileItemActions.openWith(bundleID: bundleID, item: item)
+            return
+        }
+        guard let item = selectedItem else { return }
+        FileItemActions.openWith(item, from: self)
+    }
+
+    @objc private func contextOpenInTerminal() {
+        guard let item = selectedItem else { return }
+        FileItemActions.openInTerminal(item)
+    }
+
+    @objc private func contextOpenInEditor() {
+        guard let item = selectedItem else { return }
+        FileItemActions.openInEditor(item)
+    }
+
+    func reloadGitBadges() {
+        reloadData()
+    }
+
+    var displayedRowNames: [String] {
+        treeModel.displayRows.map { $0.item.name }
     }
 }
 
@@ -332,12 +643,13 @@ extension FolderContentsTableView: NSTableViewDelegate {
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        let row = selectedRow
-        guard row >= 0, treeModel.displayRows.indices.contains(row) else {
-            onItemSelected?(nil)
-            return
-        }
-        onItemSelected?(treeModel.displayRows[row].item)
+        notifySelectionChanged()
+    }
+
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard treeModel.displayRows.indices.contains(row) else { return nil }
+        guard selectedRowIndexes.contains(row) else { return nil }
+        return FileItemDragSupport.pasteboardWriter(for: treeModel.displayRows[row].item)
     }
 
     private func makePreviewCell(for displayRow: DisplayRow, in tableView: NSTableView) -> NSView {
@@ -367,7 +679,8 @@ extension FolderContentsTableView: NSTableViewDelegate {
             item: displayRow.item,
             depth: displayRow.depth,
             isExpanded: displayRow.isExpanded,
-            textSize: textSize
+            textSize: textSize,
+            gitStatus: gitStatusProvider?(displayRow.item)
         )
 
         return cell
@@ -380,12 +693,20 @@ extension FolderContentsTableView: NSTableViewDelegate {
         }()
 
         cell.identifier = id
+        let sizeFraction: CGFloat?
+        if column == .size, maxVisibleFileSize > 0, let bytes = displayRow.item.size, !displayRow.item.isDirectory {
+            sizeFraction = CGFloat(Double(bytes) / Double(maxVisibleFileSize))
+        } else {
+            sizeFraction = nil
+        }
+
         cell.configure(
             text: displayRow.item.value(for: column),
             depth: displayRow.depth,
             textSize: textSize,
             zoom: zoom,
-            alignment: column == .size ? .right : .left
+            alignment: column == .size ? .right : .left,
+            sizeBarFraction: sizeFraction
         )
         return cell
     }
@@ -435,13 +756,13 @@ private final class IndentedPreviewCell: NSTableCellView {
             return
         }
 
-        if item.isContainer {
+        guard item.supportsThumbnail else {
             thumbnailView.image = nil
             return
         }
 
-        guard item.supportsThumbnail else {
-            thumbnailView.image = nil
+        if item.isBrowsableArchive {
+            thumbnailView.image = FileIconCache.shared.icon(for: item)
             return
         }
 
@@ -462,18 +783,34 @@ private final class IndentedPreviewCell: NSTableCellView {
 }
 
 private final class IndentedTextCell: NSTableCellView {
+    private let barView = NSView()
     private let label = NSTextField(labelWithString: "")
     private var leadingConstraint: NSLayoutConstraint?
+    private var barLeadingConstraint: NSLayoutConstraint?
+    private var barWidthConstraint: NSLayoutConstraint?
+    private var storedBarFraction: CGFloat = 0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        barView.translatesAutoresizingMaskIntoConstraints = false
+        barView.wantsLayer = true
+        barView.layer?.cornerRadius = 3
+        addSubview(barView)
+
         label.translatesAutoresizingMaskIntoConstraints = false
         addSubview(label)
         textField = label
 
         leadingConstraint = label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4)
+        barLeadingConstraint = barView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4)
+        barWidthConstraint = barView.widthAnchor.constraint(equalToConstant: 0)
 
         NSLayoutConstraint.activate([
+            barLeadingConstraint!,
+            barView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
+            barView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            barView.heightAnchor.constraint(equalToConstant: 16),
+            barWidthConstraint!,
             leadingConstraint!,
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
             label.centerYAnchor.constraint(equalTo: centerYAnchor)
@@ -484,12 +821,42 @@ private final class IndentedTextCell: NSTableCellView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(text: String, depth: Int, textSize: PreviewTextSize, zoom: Double, alignment: NSTextAlignment) {
-        leadingConstraint?.constant = PreviewTheme.treeIndent(for: depth) + 4
+    func configure(
+        text: String,
+        depth: Int,
+        textSize: PreviewTextSize,
+        zoom: Double,
+        alignment: NSTextAlignment,
+        sizeBarFraction: CGFloat? = nil
+    ) {
+        let indent = PreviewTheme.treeIndent(for: depth) + 4
+        leadingConstraint?.constant = indent
+        barLeadingConstraint?.constant = indent
+        storedBarFraction = sizeBarFraction ?? 0
+
         let size = max(10, textSize.pointSize * zoom)
         label.font = .systemFont(ofSize: size, weight: .regular)
         label.textColor = .secondaryLabelColor
         label.alignment = alignment
         label.stringValue = text
+        applySizeBar()
+    }
+
+    override func layout() {
+        super.layout()
+        applySizeBar()
+    }
+
+    private func applySizeBar() {
+        let indent = leadingConstraint?.constant ?? 4
+        if storedBarFraction > 0 {
+            let trackWidth = max(24, bounds.width - indent - 8)
+            barWidthConstraint?.constant = trackWidth * min(1, storedBarFraction)
+            barView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+            barView.isHidden = false
+        } else {
+            barWidthConstraint?.constant = 0
+            barView.isHidden = true
+        }
     }
 }

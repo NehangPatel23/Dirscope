@@ -9,6 +9,10 @@ enum ArchiveSandboxAccess {
 
     private static var tempCopies: [String: URL] = [:]
     private static var dataCache: [ArchiveCacheKey: Data] = [:]
+    private static var cacheOrder: [ArchiveCacheKey] = []
+    private static var cacheBytesTotal: Int = 0
+    private static let maxCacheEntries = 8
+    private static let maxCacheBytes = 128 * 1024 * 1024
     private static let cacheLock = NSLock()
     private static let tempDirectory: URL = {
         let url = FileManager.default.temporaryDirectory
@@ -44,12 +48,32 @@ enum ArchiveSandboxAccess {
         }
 
         if let result {
-            cacheLock.lock()
-            dataCache[cacheKey] = result
-            cacheLock.unlock()
+            storeInDataCache(key: cacheKey, data: result)
         }
 
         return result
+    }
+
+    private static func storeInDataCache(key: ArchiveCacheKey, data: Data) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+
+        if let existing = dataCache[key] {
+            cacheBytesTotal -= existing.count
+            cacheOrder.removeAll { $0 == key }
+        }
+
+        dataCache[key] = data
+        cacheOrder.append(key)
+        cacheBytesTotal += data.count
+
+        while cacheOrder.count > maxCacheEntries || cacheBytesTotal > maxCacheBytes {
+            guard let evictKey = cacheOrder.first else { break }
+            cacheOrder.removeFirst()
+            if let evicted = dataCache.removeValue(forKey: evictKey) {
+                cacheBytesTotal -= evicted.count
+            }
+        }
     }
 
     /// Copies the archive into the extension container so sandboxed helper tools can read it.

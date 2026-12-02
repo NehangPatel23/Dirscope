@@ -52,6 +52,11 @@ struct AboutPageView: View {
                 ExtensionSettings.openQuickLookExtensions()
             }
             .padding(.top, 18)
+
+            SettingsActionButton(title: "Export Diagnostics…") {
+                DiagnosticsExporter.presentExportPanel()
+            }
+            .padding(.top, 10)
         }
     }
 }

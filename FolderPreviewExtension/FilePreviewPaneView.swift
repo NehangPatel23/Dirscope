@@ -3,14 +3,28 @@ import AVFoundation
 import AVKit
 import ImageIO
 import ObjectiveC
+import PDFKit
 import QuickLookUI
 import UniformTypeIdentifiers
+import WebKit
+
+private enum OfficePreviewDisplayMode: Int {
+    case extracted = 0
+    case quickLook = 1
+}
 
 final class FilePreviewPaneView: NSView {
+    var onArchivePasswordNeeded: ((URL) -> Void)?
+
+    var isImagePreviewActive: Bool {
+        !imageInspector.isHidden
+    }
+
     private let fileIconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let modeControl = NSSegmentedControl()
+    private let copyButton = NSButton()
     private let encodingPopup = NSPopUpButton()
     private let topSeparator = NSBox()
     private let contentContainer = NSView()
@@ -25,15 +39,25 @@ final class FilePreviewPaneView: NSView {
     private var playerFileIsSecurityScoped = false
     private var mediaToken: UUID?
     private let sourceScrollView = NSScrollView()
+    private let sourceTextView = PreviewTextView()
     private let sourceCanvas = SourceCanvasView()
+    private var sourceUsesCanvas = false
     private let renderedScrollView = NSScrollView()
     private let renderedTextView = PreviewTextView()
+    private let formattedWebView = FormattedPreviewWebView(frame: .zero)
+    private let pdfStripContainer = NSView()
+    private let pdfThumbnailScrollView = NSScrollView()
+    private let pdfThumbnailView = PDFThumbnailView()
+    private let pdfScrollView = NSScrollView()
+    private let pdfView = PDFView()
     private let imageScrollView = NSScrollView()
     private let imagePreviewView = NSImageView()
     private let svgImageView = NSImageView()
     private let placeholderView = PreviewPlaceholderView()
+    private let diffPane = SideBySideDiffView()
 
     private var currentItem: FileItem?
+    private var diffLoadToken: UUID?
     private var currentSourceText: String?
     private var currentRichFormat: RichTextPreviewFormat?
     private var displayMode: FilePreviewDisplayMode = .source
@@ -41,6 +65,22 @@ final class FilePreviewPaneView: NSView {
     private var archiveEntryData: Data?
     private var archiveLoadToken: UUID?
     private var highlightToken = UUID()
+    private var officePreviewActive = false
+    private var officeDisplayMode: OfficePreviewDisplayMode = .quickLook
+    private var cachedOfficePreview: OfficePreviewDocument?
+    private var cachedOfficePreviewURL: URL?
+    private var cachedOfficePackageData: Data?
+    private var formattedWebFailed = false
+    private var hexPreviewActive = false
+    private var cloudFetchToken: UUID?
+    private var cachedCSVTableHTML: String?
+    private var cachedParquetTableHTML: String?
+    private var cachedEmailHTML: String?
+    private var cachedEmailFormattedText: String?
+    private var cachedStructuredHTML: String?
+    private var revealEnvSecrets = false
+    private var pendingEnvSourceText: String?
+    private let revealSecretsButton = NSButton(title: "Reveal secrets", target: nil, action: nil)
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -54,13 +94,33 @@ final class FilePreviewPaneView: NSView {
 
     func show(item: FileItem?) {
         stopMediaPlayer()
+        CloudFileAccess.cancelActive()
+        cloudFetchToken = nil
+        cachedCSVTableHTML = nil
+        cachedParquetTableHTML = nil
+        cachedEmailHTML = nil
+        cachedEmailFormattedText = nil
+        cachedStructuredHTML = nil
+        revealEnvSecrets = false
+        pendingEnvSourceText = nil
+        revealSecretsButton.isHidden = true
         cleanupExtractedTempFile()
         archiveEntryData = nil
         archiveLoadToken = nil
+        diffLoadToken = nil
+        diffPane.isHidden = true
         currentItem = item
         currentSourceText = nil
         currentRichFormat = nil
+        officePreviewActive = false
+        cachedOfficePreview = nil
+        cachedOfficePreviewURL = nil
+        cachedOfficePackageData = nil
+        hexPreviewActive = false
+        sourceUsesCanvas = false
+        formattedWebFailed = false
         modeControl.isHidden = true
+        copyButton.isHidden = true
         encodingPopup.isHidden = true
         setDocumentChrome(hidden: false)
 
@@ -100,45 +160,194 @@ final class FilePreviewPaneView: NSView {
             return
         }
 
+        if NotebookPreview.isNotebook(fileName: item.name) {
+            previewWhenCloudReady(for: item) { [weak self] in self?.showNotebookPreview(for: item) }
+            return
+        }
+
+        if EmailMessagePreview.isEmail(fileName: item.name) {
+            previewWhenCloudReady(for: item) { [weak self] in self?.showEmailPreview(for: item) }
+            return
+        }
+
+        if MailboxPreview.isMboxFile(fileName: item.name) {
+            previewWhenCloudReady(for: item) { [weak self] in self?.showMboxPreview(for: item) }
+            return
+        }
+
+        if MsgMessagePreview.isMsg(fileName: item.name) {
+            previewWhenCloudReady(for: item) { [weak self] in self?.showMsgPreview(for: item) }
+            return
+        }
+
+        if SQLitePreview.isSQLite(fileName: item.name) {
+            previewWhenCloudReady(for: item) { [weak self] in self?.showSQLitePreview(for: item) }
+            return
+        }
+
+        if PlistPreview.isPlist(fileName: item.name) {
+            previewWhenCloudReady(for: item) { [weak self] in self?.showPlistPreview(for: item) }
+            return
+        }
+
+        if ParquetFooterReader.isParquet(fileName: item.name) {
+            previewWhenCloudReady(for: item) { [weak self] in self?.showParquetPreview(for: item) }
+            return
+        }
+
+        if Self.isSystemQuickLookAsset(fileName: item.name),
+           Self.canOfferSystemPreview(for: item.url) {
+            previewWhenCloudReady(for: item) { [weak self] in
+                guard let self else { return }
+                if self.showQuickLookPreview(for: item.url) { return }
+                self.showHexPreview(for: item, data: nil)
+            }
+            return
+        }
+
         if InlineFilePreviewLoader.isTextPreviewable(item.url) {
-            if (item.size ?? 0) > 96_000 {
-                showTextFileAsynchronously(item)
-                return
-            }
-            if let text = InlineFilePreviewLoader.loadText(from: item.url) {
-                showRichOrPlainText(text, for: item)
-                return
-            }
+            previewWhenCloudReady(for: item) { [weak self] in self?.showDiskTextPreview(for: item) }
+            return
+        }
+
+        if BinaryHexPreview.prefersHexPreview(fileName: item.name) {
+            showHexPreview(for: item, data: nil)
+            return
+        }
+
+        if OfficeDocumentPreview.isLegacyBinaryOffice(fileName: item.name) {
+            previewWhenCloudReady(for: item) { [weak self] in self?.showLegacyOfficeFile(item) }
+            return
         }
 
         if OfficeDocumentPreview.isPreviewable(fileName: item.name) {
-            showOfficeFile(item)
+            previewWhenCloudReady(for: item) { [weak self] in self?.showOfficeFile(item) }
+            return
+        }
+
+        if Self.isPDFFile(named: item.name) {
+            previewWhenCloudReady(for: item) { [weak self] in self?.showPDFFile(item) }
             return
         }
 
         if Self.isImageFile(named: item.name) {
-            showFileImagePreview(for: item)
+            previewWhenCloudReady(for: item) { [weak self] in self?.showFileImagePreview(for: item) }
             return
         }
 
         if Self.isPlayableMedia(named: item.name) {
-            showMediaPlayer(url: item.url)
+            previewWhenCloudReady(for: item) { [weak self] in
+                self?.showMediaPlayer(url: item.url)
+            }
             return
         }
 
-        if Self.canOfferSystemPreview(for: item.url), showQuickLookPreview(for: item.url) {
+        if Self.canOfferSystemPreview(for: item.url) {
+            previewWhenCloudReady(for: item) { [weak self] in
+                guard let self else { return }
+                if self.showQuickLookPreview(for: item.url) { return }
+                self.showHexPreview(for: item, data: nil)
+            }
             return
         }
 
-        placeholderView.configure(
-            icon: FileIconCache.shared.icon(for: item),
-            title: item.name,
-            message: "Double-click to launch in its default application."
-        )
-        showPlaceholderMode()
+        showHexPreview(for: item, data: nil)
     }
 
-    private func showTextFileAsynchronously(_ item: FileItem) {
+    func showDiff(between left: FileItem, and right: FileItem) {
+        stopMediaPlayer()
+        cleanupExtractedTempFile()
+        archiveEntryData = nil
+        currentItem = nil
+        currentSourceText = nil
+        modeControl.isHidden = true
+        copyButton.isHidden = true
+        encodingPopup.isHidden = true
+        setDocumentChrome(hidden: false)
+        setSubtitleVisible(true)
+
+        fileIconView.image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: nil)
+        titleLabel.stringValue = "Diff"
+        subtitleLabel.stringValue = "\(left.name) · \(right.name)"
+
+        let token = UUID()
+        diffLoadToken = token
+        hideAllContentViews()
+        diffPane.isHidden = false
+        diffPane.showLoading(leftTitle: left.name, rightTitle: right.name)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let leftText = Self.loadTextForDiff(item: left) ?? ""
+            let rightText = Self.loadTextForDiff(item: right) ?? ""
+            let rows = TextDiffEngine.sideBySideRows(leftText: leftText, rightText: rightText)
+            DispatchQueue.main.async {
+                guard let self, self.diffLoadToken == token else { return }
+                self.diffPane.display(rows: rows, leftTitle: left.name, rightTitle: right.name)
+            }
+        }
+    }
+
+    private static func loadTextForDiff(item: FileItem) -> String? {
+        if item.isArchiveEntry {
+            guard let data = ArchiveContentLoader.extractEntryData(from: item.url, path: item.relativePath) else {
+                return nil
+            }
+            return String(data: data, encoding: .utf8)
+                ?? String(data: data, encoding: .isoLatin1)
+        }
+        return InlineFilePreviewLoader.loadText(from: item.url)
+    }
+
+    private func previewWhenCloudReady(for item: FileItem, perform: @escaping () -> Void) {
+        guard !item.isArchiveEntry else {
+            perform()
+            return
+        }
+
+        let url = item.url
+        guard CloudFileAccess.needsDownload(at: url) else {
+            perform()
+            return
+        }
+
+        let token = UUID()
+        cloudFetchToken = token
+        let itemID = item.id
+
+        placeholderView.configure(
+            icon: NSImage(systemSymbolName: "icloud.and.arrow.down", accessibilityDescription: nil),
+            title: item.name,
+            message: "Download to preview…"
+        )
+        showPlaceholderMode()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = CloudFileAccess.ensureDownloaded(at: url)
+            DispatchQueue.main.async {
+                guard let self, self.cloudFetchToken == token, self.currentItem?.id == itemID else { return }
+                switch result {
+                case .local:
+                    perform()
+                case .unavailableInCloud:
+                    self.placeholderView.configure(
+                        icon: NSImage(systemSymbolName: "icloud.and.arrow.down", accessibilityDescription: nil),
+                        title: item.name,
+                        message: "This file is in iCloud and isn’t on this Mac yet. Check the network connection, then select it again."
+                    )
+                    self.showPlaceholderMode()
+                case .failed:
+                    self.placeholderView.configure(
+                        icon: FileIconCache.shared.icon(for: item),
+                        title: item.name,
+                        message: "This file could not be downloaded from iCloud."
+                    )
+                    self.showPlaceholderMode()
+                }
+            }
+        }
+    }
+
+    private func showNotebookPreview(for item: FileItem) {
         let token = UUID()
         archiveLoadToken = token
         placeholderView.configure(
@@ -151,18 +360,380 @@ final class FilePreviewPaneView: NSView {
         let url = item.url
         let itemID = item.id
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let text = InlineFilePreviewLoader.loadText(from: url)
+            guard let previewData = InlineFilePreviewLoader.readPreviewData(from: url),
+                  let rendered = NotebookPreview.render(from: previewData.bytes, fileName: item.name) else {
+                DispatchQueue.main.async {
+                    guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                    self.showHexPreview(for: item, data: nil)
+                }
+                return
+            }
+
             DispatchQueue.main.async {
                 guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
-                if let text {
-                    self.showRichOrPlainText(text, for: item)
-                } else {
-                    self.placeholderView.configure(
-                        icon: FileIconCache.shared.icon(for: item),
-                        title: item.name,
-                        message: "Double-click to launch in its default application."
-                    )
-                    self.showPlaceholderMode()
+                self.hexPreviewActive = false
+                self.subtitleLabel.stringValue = rendered.subtitle
+                self.setSubtitleVisible(true)
+                self.currentSourceText = rendered.body
+                self.showRichOrPlainText(rendered.body, for: item)
+            }
+        }
+    }
+
+    private func showParquetPreview(for item: FileItem) {
+        let token = UUID()
+        archiveLoadToken = token
+        placeholderView.configure(
+            icon: FileIconCache.shared.icon(for: item),
+            title: item.name,
+            message: "Loading preview…"
+        )
+        showPlaceholderMode()
+
+        let url = item.url
+        let itemID = item.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let summary = ParquetFooterReader.readSummary(at: url)
+            let sample = ParquetFooterReader.sampleTable(at: url)
+            DispatchQueue.main.async {
+                guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                guard let summary, summary.footerParsed || !summary.columnNames.isEmpty || summary.numRows != nil else {
+                    self.showHexPreview(for: item, data: nil)
+                    return
+                }
+                self.presentParquetMetadata(summary: summary, sample: sample, for: item)
+            }
+        }
+    }
+
+    private func showEmailPreview(for item: FileItem) {
+        let token = UUID()
+        archiveLoadToken = token
+        placeholderView.configure(
+            icon: FileIconCache.shared.icon(for: item),
+            title: item.name,
+            message: "Loading preview…"
+        )
+        showPlaceholderMode()
+
+        let url = item.url
+        let itemID = item.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let previewData = InlineFilePreviewLoader.readPreviewData(from: url),
+                  let rendered = EmailMessagePreview.render(
+                    from: previewData.bytes,
+                    fileName: item.name,
+                    maxSourceBytes: InlineFilePreviewLoader.maxPreviewBytes
+                  ) else {
+                DispatchQueue.main.async {
+                    guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                    self.showHexPreview(for: item, data: nil)
+                }
+                return
+            }
+
+            DispatchQueue.main.async {
+                guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                self.presentEmailPreview(rendered, for: item)
+            }
+        }
+    }
+
+    private func presentParquetMetadata(
+        summary: ParquetFooterReader.Summary,
+        sample: ParquetFooterReader.SampleTable?,
+        for item: FileItem
+    ) {
+        let tableNote: String?
+        if sample == nil {
+            tableNote = "Table sample unavailable (compressed or non-PLAIN encodings). Metadata only."
+        } else {
+            tableNote = nil
+        }
+        let text = ParquetFooterReader.formattedSummary(summary, fileName: item.name, tableNote: tableNote)
+        hexPreviewActive = false
+        currentSourceText = text
+        cachedParquetTableHTML = sample.map { ParquetTablePreview.htmlDocument(from: $0, title: item.name) }
+        if cachedParquetTableHTML != nil {
+            currentRichFormat = .parquet
+            modeControl.isHidden = false
+            modeControl.setLabel(RichTextPreviewFormat.parquet.sourceLabel, forSegment: 0)
+            modeControl.setLabel(RichTextPreviewFormat.parquet.renderedLabel, forSegment: 1)
+            displayMode = .source
+            modeControl.selectedSegment = displayMode.rawValue
+            refreshPreviewControlAccessibility()
+        } else {
+            currentRichFormat = nil
+            modeControl.isHidden = true
+        }
+        subtitleLabel.stringValue = sample == nil ? "Parquet metadata" : "Parquet · table sample"
+        setSubtitleVisible(true)
+        applyDisplayMode()
+        updateCopyButtonVisibility()
+    }
+
+    private func presentEmailPreview(_ rendered: EmailMessagePreview.Rendered, for item: FileItem) {
+        hexPreviewActive = false
+        currentSourceText = rendered.rawMIME
+        cachedEmailHTML = rendered.formattedHTML
+        cachedEmailFormattedText = rendered.formattedPlain
+        cachedStructuredHTML = nil
+        currentRichFormat = .email
+        subtitleLabel.stringValue = rendered.subtitle
+        setSubtitleVisible(true)
+        modeControl.isHidden = false
+        modeControl.setLabel(RichTextPreviewFormat.email.sourceLabel, forSegment: 0)
+        modeControl.setLabel(RichTextPreviewFormat.email.renderedLabel, forSegment: 1)
+        displayMode = .source
+        modeControl.selectedSegment = displayMode.rawValue
+        refreshPreviewControlAccessibility()
+        applyDisplayMode()
+        updateCopyButtonVisibility()
+    }
+
+    private func showMboxPreview(for item: FileItem) {
+        let token = UUID()
+        archiveLoadToken = token
+        placeholderView.configure(
+            icon: FileIconCache.shared.icon(for: item),
+            title: item.name,
+            message: "Loading mailbox…"
+        )
+        showPlaceholderMode()
+        let url = item.url
+        let itemID = item.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]),
+                  let mailbox = MailboxPreview.parseMessages(from: data),
+                  let first = mailbox.messages.first,
+                  let rendered = EmailMessagePreview.render(
+                    from: first,
+                    fileName: item.name,
+                    maxSourceBytes: InlineFilePreviewLoader.maxPreviewBytes
+                  ) else {
+                DispatchQueue.main.async {
+                    guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                    self.showHexPreview(for: item, data: nil)
+                }
+                return
+            }
+            var indexLines = ["\(item.name)", "", "Messages: \(mailbox.messages.count)" + (mailbox.truncated ? " (truncated)" : ""), ""]
+            for (idx, message) in mailbox.messages.prefix(40).enumerated() {
+                if let r = EmailMessagePreview.render(from: message, fileName: "msg-\(idx)", maxSourceBytes: 64_000) {
+                    indexLines.append("\(idx + 1). \(r.subtitle)")
+                }
+            }
+            let indexText = indexLines.joined(separator: "\n")
+            DispatchQueue.main.async {
+                guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                var combined = rendered
+                combined = EmailMessagePreview.Rendered(
+                    subtitle: "\(mailbox.messages.count) messages · \(rendered.subtitle)",
+                    rawMIME: indexText + "\n\n—— First message ——\n\n" + rendered.rawMIME,
+                    formattedPlain: rendered.formattedPlain,
+                    formattedHTML: rendered.formattedHTML
+                )
+                self.presentEmailPreview(combined, for: item)
+            }
+        }
+    }
+
+    private func showMsgPreview(for item: FileItem) {
+        let token = UUID()
+        archiveLoadToken = token
+        placeholderView.configure(
+            icon: FileIconCache.shared.icon(for: item),
+            title: item.name,
+            message: "Loading message…"
+        )
+        showPlaceholderMode()
+        let url = item.url
+        let itemID = item.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let data = try? Data(contentsOf: url) else {
+                DispatchQueue.main.async {
+                    guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                    self.showHexPreview(for: item, data: nil)
+                }
+                return
+            }
+            let rendered = MsgMessagePreview.render(from: data, fileName: item.name)
+            DispatchQueue.main.async {
+                guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                self.presentMsgPreview(rendered, for: item)
+            }
+        }
+    }
+
+    private func presentMsgPreview(_ rendered: MsgMessagePreview.Rendered, for item: FileItem) {
+        hexPreviewActive = false
+        currentSourceText = rendered.sourceStrings.joined(separator: "\n")
+        cachedEmailHTML = nil
+        cachedEmailFormattedText = rendered.formattedPlain
+        cachedStructuredHTML = nil
+        currentRichFormat = .email
+        subtitleLabel.stringValue = rendered.subject ?? item.name
+        setSubtitleVisible(true)
+        modeControl.isHidden = false
+        modeControl.setLabel("Strings", forSegment: 0)
+        modeControl.setLabel("Formatted", forSegment: 1)
+        displayMode = .rendered
+        modeControl.selectedSegment = displayMode.rawValue
+        refreshPreviewControlAccessibility()
+        applyDisplayMode()
+        updateCopyButtonVisibility()
+    }
+
+    private func showSQLitePreview(for item: FileItem) {
+        let token = UUID()
+        archiveLoadToken = token
+        placeholderView.configure(
+            icon: FileIconCache.shared.icon(for: item),
+            title: item.name,
+            message: "Opening database…"
+        )
+        showPlaceholderMode()
+        let url = item.url
+        let itemID = item.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let rendered = SQLitePreview.render(at: url, fileName: item.name)
+            DispatchQueue.main.async {
+                guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                guard let rendered else {
+                    self.showHexPreview(for: item, data: nil)
+                    return
+                }
+                self.presentStructuredPreview(
+                    source: rendered.schemaText,
+                    html: rendered.htmlTable,
+                    format: .sqlite,
+                    subtitle: rendered.note ?? "SQLite",
+                    for: item
+                )
+            }
+        }
+    }
+
+    private func showPlistPreview(for item: FileItem) {
+        let token = UUID()
+        archiveLoadToken = token
+        placeholderView.configure(
+            icon: FileIconCache.shared.icon(for: item),
+            title: item.name,
+            message: "Loading plist…"
+        )
+        showPlaceholderMode()
+        let url = item.url
+        let itemID = item.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let data = try? Data(contentsOf: url),
+                  let rendered = PlistPreview.render(from: data, fileName: item.name) else {
+                DispatchQueue.main.async {
+                    guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                    self.showHexPreview(for: item, data: nil)
+                }
+                return
+            }
+            DispatchQueue.main.async {
+                guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                self.presentStructuredPreview(
+                    source: rendered.sourceText,
+                    html: rendered.formattedHTML,
+                    format: .plist,
+                    subtitle: rendered.isBinary ? "Binary plist" : "Property list",
+                    for: item
+                )
+            }
+        }
+    }
+
+    private func presentStructuredPreview(
+        source: String,
+        html: String?,
+        format: RichTextPreviewFormat,
+        subtitle: String,
+        for item: FileItem
+    ) {
+        hexPreviewActive = false
+        currentSourceText = source
+        cachedStructuredHTML = html
+        cachedEmailHTML = nil
+        cachedEmailFormattedText = nil
+        currentRichFormat = format
+        subtitleLabel.stringValue = subtitle
+        setSubtitleVisible(true)
+        if html != nil {
+            modeControl.isHidden = false
+            modeControl.setLabel(format.sourceLabel, forSegment: 0)
+            modeControl.setLabel(format.renderedLabel, forSegment: 1)
+            displayMode = .source
+            modeControl.selectedSegment = displayMode.rawValue
+        } else {
+            modeControl.isHidden = true
+            displayMode = .source
+        }
+        refreshPreviewControlAccessibility()
+        applyDisplayMode()
+        updateCopyButtonVisibility()
+    }
+
+    private func presentChatPreview(_ rendered: ChatExportPreview.Rendered, for item: FileItem) {
+        presentStructuredPreview(
+            source: rendered.plainTranscript,
+            html: rendered.formattedHTML,
+            format: .chat,
+            subtitle: "\(rendered.kind) chat export",
+            for: item
+        )
+    }
+
+    private func showDiskTextPreview(for item: FileItem) {
+        let token = UUID()
+        archiveLoadToken = token
+        placeholderView.configure(
+            icon: FileIconCache.shared.icon(for: item),
+            title: item.name,
+            message: "Loading preview…"
+        )
+        showPlaceholderMode()
+
+        let url = item.url
+        let itemID = item.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let previewData = InlineFilePreviewLoader.readPreviewData(from: url) else {
+                DispatchQueue.main.async {
+                    guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                    self.showHexPreview(for: item, data: nil)
+                }
+                return
+            }
+
+            let chunks = InlineFilePreviewLoader.progressiveChunks(
+                from: previewData.bytes,
+                fileLargerThanCap: previewData.fileExceedsCap
+            )
+
+            DispatchQueue.main.async {
+                guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                if let chat = ChatExportPreview.detectAndRender(from: previewData.bytes, fileName: item.name) {
+                    self.presentChatPreview(chat, for: item)
+                    return
+                }
+                guard let chunks else {
+                    self.showHexPreview(for: item, data: previewData.bytes)
+                    return
+                }
+
+                self.hexPreviewActive = false
+                self.currentSourceText = chunks.initial
+                self.showRichOrPlainText(chunks.initial, for: item)
+
+                guard chunks.initial != chunks.full else { return }
+                DispatchQueue.main.async {
+                    guard self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                    self.currentSourceText = chunks.full
+                    self.applySourceHighlighting(chunks.full)
+                    self.updateCopyButtonVisibility()
                 }
             }
         }
@@ -190,7 +761,11 @@ final class FilePreviewPaneView: NSView {
                   !data.isEmpty else {
                 DispatchQueue.main.async {
                     guard self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
-                    self.showArchivePreviewFailure(for: item)
+                    if ArchiveContentLoader.listingNeedsPassword(for: archiveURL) {
+                        self.onArchivePasswordNeeded?(archiveURL)
+                    } else {
+                        self.showArchivePreviewFailure(for: item)
+                    }
                 }
                 return
             }
@@ -200,7 +775,25 @@ final class FilePreviewPaneView: NSView {
                 DispatchQueue.main.async {
                     guard self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
                     self.archiveEntryData = data
-                    self.showOfficePreview(preview)
+                    self.cachedOfficePackageData = data
+                    self.officePreviewActive = true
+                    self.cachedOfficePreview = preview
+                    self.currentSourceText = preview.attributedText.string
+
+                    if let tempURL = ArchiveContentLoader.writeEntryDataToTempFile(data, filename: item.name) {
+                        self.extractedTempURL = tempURL
+                        self.cachedOfficePreviewURL = tempURL
+                        if Self.canOfferSystemPreview(for: tempURL) {
+                            self.configureOfficeModeControl()
+                            self.officeDisplayMode = .quickLook
+                            self.modeControl.selectedSegment = OfficePreviewDisplayMode.quickLook.rawValue
+                            self.applyOfficeDisplayMode()
+                            return
+                        }
+                    }
+
+                    self.officeDisplayMode = .extracted
+                    self.showOfficeExtractedPreview(preview)
                 }
                 return
             }
@@ -242,9 +835,105 @@ final class FilePreviewPaneView: NSView {
     private func presentArchiveEntryData(_ data: Data, for item: FileItem) {
         archiveEntryData = data
 
-        if InlineFilePreviewLoader.isTextPreviewable(fileName: item.name),
-           let text = InlineFilePreviewLoader.decodeText(from: data) {
-            showRichOrPlainText(text, for: item)
+        if NotebookPreview.isNotebook(fileName: item.name),
+           let rendered = NotebookPreview.render(from: data, fileName: item.name) {
+            hexPreviewActive = false
+            subtitleLabel.stringValue = rendered.subtitle
+            setSubtitleVisible(true)
+            currentSourceText = rendered.body
+            showRichOrPlainText(rendered.body, for: item)
+            return
+        }
+
+        if EmailMessagePreview.isEmail(fileName: item.name),
+           let rendered = EmailMessagePreview.render(
+               from: data,
+               fileName: item.name,
+               maxSourceBytes: InlineFilePreviewLoader.maxPreviewBytes
+           ) {
+            presentEmailPreview(rendered, for: item)
+            return
+        }
+
+        if MailboxPreview.isMboxFile(fileName: item.name),
+           let mailbox = MailboxPreview.parseMessages(from: data),
+           let first = mailbox.messages.first,
+           let rendered = EmailMessagePreview.render(
+               from: first,
+               fileName: item.name,
+               maxSourceBytes: InlineFilePreviewLoader.maxPreviewBytes
+           ) {
+            presentEmailPreview(
+                EmailMessagePreview.Rendered(
+                    subtitle: "\(mailbox.messages.count) messages · \(rendered.subtitle)",
+                    rawMIME: rendered.rawMIME,
+                    formattedPlain: rendered.formattedPlain,
+                    formattedHTML: rendered.formattedHTML
+                ),
+                for: item
+            )
+            return
+        }
+
+        if MsgMessagePreview.isMsg(fileName: item.name) {
+            presentMsgPreview(MsgMessagePreview.render(from: data, fileName: item.name), for: item)
+            return
+        }
+
+        if PlistPreview.isPlist(fileName: item.name, dataPrefix: data),
+           let rendered = PlistPreview.render(from: data, fileName: item.name) {
+            presentStructuredPreview(
+                source: rendered.sourceText,
+                html: rendered.formattedHTML,
+                format: .plist,
+                subtitle: rendered.isBinary ? "Binary plist" : "Property list",
+                for: item
+            )
+            return
+        }
+
+        if let chat = ChatExportPreview.detectAndRender(from: data, fileName: item.name) {
+            presentChatPreview(chat, for: item)
+            return
+        }
+
+        if ParquetFooterReader.isParquet(fileName: item.name),
+           let summary = ParquetFooterReader.readSummary(from: data),
+           summary.footerParsed || !summary.columnNames.isEmpty || summary.numRows != nil {
+            let sample = ParquetFooterReader.sampleTable(from: data)
+            presentParquetMetadata(summary: summary, sample: sample, for: item)
+            return
+        }
+
+        if Self.isSystemQuickLookAsset(fileName: item.name),
+           let tempURL = ArchiveContentLoader.writeEntryDataToTempFile(data, filename: item.name),
+           Self.canOfferSystemPreview(for: tempURL) {
+            extractedTempURL = tempURL
+            if showQuickLookPreview(for: tempURL) { return }
+            cleanupExtractedTempFile()
+        }
+
+        if InlineFilePreviewLoader.isTextPreviewable(fileName: item.name) {
+            let exceedsCap = data.count > InlineFilePreviewLoader.maxPreviewBytes
+            let capped = exceedsCap ? Data(data.prefix(InlineFilePreviewLoader.maxPreviewBytes)) : data
+            if let chunks = InlineFilePreviewLoader.progressiveChunks(from: capped, fileLargerThanCap: exceedsCap) {
+                hexPreviewActive = false
+                currentSourceText = chunks.initial
+                showRichOrPlainText(chunks.initial, for: item)
+                if chunks.initial != chunks.full {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.currentItem?.id == item.id else { return }
+                        self.currentSourceText = chunks.full
+                        self.applySourceHighlighting(chunks.full)
+                        self.updateCopyButtonVisibility()
+                    }
+                }
+                return
+            }
+        }
+
+        if BinaryHexPreview.prefersHexPreview(fileName: item.name) || !data.isEmpty {
+            showHexPreview(for: item, data: data)
             return
         }
 
@@ -274,6 +963,13 @@ final class FilePreviewPaneView: NSView {
             message: "This file could not be previewed from the archive. Use Open or double-click the file in the list."
         )
         showPlaceholderMode()
+    }
+
+    private static func isPDFFile(named name: String) -> Bool {
+        let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
+        if ext == "pdf" { return true }
+        guard let type = UTType(filenameExtension: ext) else { return false }
+        return type.conforms(to: .pdf)
     }
 
     private static func isImageFile(named name: String) -> Bool {
@@ -349,6 +1045,20 @@ final class FilePreviewPaneView: NSView {
         playerFileURL = nil
     }
 
+    private func showLegacyOfficeFile(_ item: FileItem) {
+        if showQuickLookPreview(for: item.url) {
+            currentSourceText = nil
+            updateCopyButtonVisibility()
+            return
+        }
+        placeholderView.configure(
+            icon: FileIconCache.shared.icon(for: item),
+            title: item.name,
+            message: "This legacy Office document cannot be previewed here. Double-click to open it in its default application."
+        )
+        showPlaceholderMode()
+    }
+
     private func showOfficeFile(_ item: FileItem) {
         let token = UUID()
         archiveLoadToken = token
@@ -362,18 +1072,150 @@ final class FilePreviewPaneView: NSView {
         let url = item.url
         let fileName = item.name
         let itemID = item.id
+        let systemPreview = Self.canOfferSystemPreview(for: url)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let package = OfficeDocumentPreview.loadPackage(at: url)
             let preview = package.flatMap { OfficeDocumentPreview.preview(of: $0, fileName: fileName) }
             DispatchQueue.main.async {
                 guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                self.cachedOfficePreviewURL = url
+                self.cachedOfficePackageData = package
+                self.cachedOfficePreview = preview
+                self.officePreviewActive = true
+                self.currentSourceText = preview?.attributedText.string
+
+                if systemPreview, preview != nil {
+                    self.configureOfficeModeControl()
+                    self.officeDisplayMode = .quickLook
+                    self.modeControl.selectedSegment = OfficePreviewDisplayMode.quickLook.rawValue
+                    self.applyOfficeDisplayMode()
+                    return
+                }
+
                 if let preview {
-                    self.showOfficePreview(preview)
-                } else if !Self.canOfferSystemPreview(for: url) || !self.showQuickLookPreview(for: url) {
+                    self.officeDisplayMode = .extracted
+                    self.showOfficeExtractedPreview(preview)
+                    return
+                }
+
+                if systemPreview, self.showQuickLookPreview(for: url) {
+                    self.updateCopyButtonVisibility()
+                    return
+                }
+
+                self.officePreviewActive = false
+                self.placeholderView.configure(
+                    icon: FileIconCache.shared.icon(for: item),
+                    title: item.name,
+                    message: "This document could not be previewed. Double-click to open it in its default application."
+                )
+                self.showPlaceholderMode()
+            }
+        }
+    }
+
+    private func configureOfficeModeControl() {
+        modeControl.isHidden = false
+        modeControl.setLabel("Extracted text", forSegment: 0)
+        modeControl.setLabel("Preview", forSegment: 1)
+        modeControl.selectedSegment = officeDisplayMode.rawValue
+        refreshPreviewControlAccessibility()
+        updateCopyButtonVisibility()
+    }
+
+    private func applyOfficeDisplayMode() {
+        guard let url = cachedOfficePreviewURL else { return }
+        switch officeDisplayMode {
+        case .quickLook:
+            _ = showQuickLookPreview(for: url)
+        case .extracted:
+            if let preview = cachedOfficePreview {
+                showOfficeExtractedPreview(preview)
+            }
+        }
+        updateCopyButtonVisibility()
+    }
+
+    private func showOfficeExtractedPreview(_ preview: OfficePreviewDocument) {
+        hideAllContentViews()
+        setDocumentChrome(hidden: false)
+        subtitleLabel.stringValue = preview.summary
+        setSubtitleVisible(true)
+        encodingPopup.isHidden = true
+        currentSourceText = preview.attributedText.string
+
+        if let item = currentItem,
+           let data = cachedOfficePackageData ?? archiveEntryData,
+           let html = OfficeDocumentPreview.spreadsheetHTML(of: data, fileName: item.name) {
+            _ = showFormattedWebPreview(html: html, baseURL: previewBaseURL(for: item))
+            updateCopyButtonVisibility()
+            return
+        }
+
+        installRenderedText(preview.attributedText)
+        updateCopyButtonVisibility()
+    }
+
+    private func showHexPreview(for item: FileItem, data: Data?) {
+        let token = UUID()
+        archiveLoadToken = token
+        let itemID = item.id
+
+        func presentHex(_ bytes: Data) {
+            let dump = BinaryHexPreview.format(data: bytes)
+            guard !dump.isEmpty else {
+                placeholderView.configure(
+                    icon: FileIconCache.shared.icon(for: item),
+                    title: item.name,
+                    message: "Double-click to launch in its default application."
+                )
+                showPlaceholderMode()
+                return
+            }
+            hexPreviewActive = true
+            officePreviewActive = false
+            currentRichFormat = nil
+            modeControl.isHidden = true
+            subtitleLabel.stringValue = "Hex dump"
+            setSubtitleVisible(true)
+            currentSourceText = dump
+            showSourceText(dump)
+            updateCopyButtonVisibility()
+        }
+
+        if let data {
+            presentHex(data)
+            return
+        }
+
+        placeholderView.configure(
+            icon: FileIconCache.shared.icon(for: item),
+            title: item.name,
+            message: "Loading preview…"
+        )
+        showPlaceholderMode()
+
+        let archiveURL = item.url
+        let relativePath = item.relativePath
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let bytes: Data?
+            if item.isArchiveEntry {
+                bytes = ArchiveContentLoader.extractEntryData(from: archiveURL, path: relativePath)
+            } else if let preview = InlineFilePreviewLoader.readPreviewData(from: item.url) {
+                bytes = preview.bytes
+            } else {
+                bytes = nil
+            }
+
+            DispatchQueue.main.async {
+                guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                if let bytes, !bytes.isEmpty {
+                    presentHex(bytes)
+                } else {
                     self.placeholderView.configure(
                         icon: FileIconCache.shared.icon(for: item),
                         title: item.name,
-                        message: "This document could not be previewed. Double-click to open it in its default application."
+                        message: "Double-click to launch in its default application."
                     )
                     self.showPlaceholderMode()
                 }
@@ -381,24 +1223,44 @@ final class FilePreviewPaneView: NSView {
         }
     }
 
-    private func showOfficePreview(_ preview: OfficePreviewDocument) {
+    private func showPDFFile(_ item: FileItem) {
+        if showPDFKitPreview(for: item.url) {
+            return
+        }
+        if showQuickLookPreview(for: item.url) {
+            return
+        }
+        placeholderView.configure(
+            icon: FileIconCache.shared.icon(for: item),
+            title: item.name,
+            message: "This PDF could not be previewed."
+        )
+        showPlaceholderMode()
+    }
+
+  @discardableResult
+    private func showPDFKitPreview(for url: URL) -> Bool {
+        guard let document = PDFDocument(url: url), document.pageCount > 0 else { return false }
         hideAllContentViews()
         setDocumentChrome(hidden: false)
-        subtitleLabel.stringValue = preview.summary
         setSubtitleVisible(true)
-        modeControl.isHidden = true
-        encodingPopup.isHidden = true
-        renderedScrollView.isHidden = false
-        renderedTextView.textStorage?.setAttributedString(preview.attributedText)
-        renderedTextView.layoutManager?.ensureLayout(for: renderedTextView.textContainer!)
-        renderedTextView.scrollToBeginningOfDocument(nil)
+        subtitleLabel.stringValue = document.pageCount == 1 ? "1 page" : "\(document.pageCount) pages"
+        pdfStripContainer.isHidden = false
+        pdfView.document = document
+        pdfView.autoScales = true
+        pdfView.displayMode = .singlePageContinuous
+        pdfView.displayDirection = .vertical
+        pdfThumbnailView.pdfView = pdfView
+        pdfThumbnailView.thumbnailSize = NSSize(width: 56, height: 72)
+        pdfThumbnailView.layout()
+        return true
     }
 
     private func showFileImagePreview(for item: FileItem) {
         let token = UUID()
         archiveLoadToken = token
         let url = item.url
-        let waitingOnCloud = Self.ubiquitousStatus(of: url) == .notDownloaded
+        let waitingOnCloud = CloudFileAccess.needsDownload(at: url)
         placeholderView.configure(
             icon: waitingOnCloud
                 ? NSImage(systemSymbolName: "icloud.and.arrow.down", accessibilityDescription: nil)
@@ -449,37 +1311,19 @@ final class FilePreviewPaneView: NSView {
     /// iCloud files that are not on disk yet have no pixels for ImageIO to read.
     /// Quick Look then draws the generic document icon, which looks like a broken preview.
     private static func loadPreviewImageResolvingCloud(at url: URL) -> ImagePreviewLoad {
-        let remote = ubiquitousStatus(of: url) == .notDownloaded
-        guard remote else {
-            return loadPreviewImage(at: url).map(ImagePreviewLoad.ready) ?? .failed
-        }
-
-        let coordinator = NSFileCoordinator()
-        let cancel = DispatchWorkItem { coordinator.cancel() }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 45, execute: cancel)
-        defer { cancel.cancel() }
-
-        var coordError: NSError?
-        var loaded: LoadedPreviewImage?
-        coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { readURL in
-            loaded = loadPreviewImage(at: readURL)
-            if loaded == nil, let data = try? Data(contentsOf: readURL, options: [.mappedIfSafe]) {
-                loaded = loadPreviewImage(from: data)
+        if CloudFileAccess.needsDownload(at: url) {
+            switch CloudFileAccess.ensureDownloaded(at: url, timeout: 45) {
+            case .local:
+                break
+            case .unavailableInCloud:
+                return .unavailableInCloud
+            case .failed:
+                return .failed
             }
         }
-        if let loaded { return .ready(loaded) }
-        if coordError != nil || ubiquitousStatus(of: url) == .notDownloaded {
-            return .unavailableInCloud
-        }
+        if let loaded = loadPreviewImage(at: url) { return .ready(loaded) }
+        if CloudFileAccess.needsDownload(at: url) { return .unavailableInCloud }
         return .failed
-    }
-
-    private static func ubiquitousStatus(of url: URL) -> URLUbiquitousItemDownloadingStatus? {
-        guard let values = try? url.resourceValues(forKeys: [
-            .isUbiquitousItemKey,
-            .ubiquitousItemDownloadingStatusKey
-        ]), values.isUbiquitousItem == true else { return nil }
-        return values.ubiquitousItemDownloadingStatus
     }
 
     private static func loadPreviewImage(from data: Data) -> LoadedPreviewImage? {
@@ -512,14 +1356,45 @@ final class FilePreviewPaneView: NSView {
 
     private static func loadPreviewImage(source: CGImageSource) -> LoadedPreviewImage? {
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let exif = props?[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        let tiff = props?[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let gps = props?[kCGImagePropertyGPSDictionary] as? [CFString: Any]
+
+        let make = tiff?[kCGImagePropertyTIFFMake] as? String
+        let model = tiff?[kCGImagePropertyTIFFModel] as? String
+        let lens = exif?[kCGImagePropertyExifLensModel] as? String
+            ?? exif?["LensModel" as CFString] as? String
+        let date = exif?[kCGImagePropertyExifDateTimeOriginal] as? String
+            ?? tiff?[kCGImagePropertyTIFFDateTime] as? String
+        let gpsSummary = Self.formatGPS(gps)
+
         let metadata = ImageFileMetadata(
             pixelWidth: integerProperty(props, kCGImagePropertyPixelWidth),
             pixelHeight: integerProperty(props, kCGImagePropertyPixelHeight),
-            profileName: props?[kCGImagePropertyProfileName] as? String
+            profileName: props?[kCGImagePropertyProfileName] as? String,
+            cameraMake: make,
+            cameraModel: model,
+            captureDate: date,
+            lensModel: lens,
+            gpsSummary: gpsSummary
         )
         guard let image = thumbnailImage(from: source, maxPixelSize: 4096)
             ?? fullSizeImage(from: source, maxPixelSize: 4096) else { return nil }
         return LoadedPreviewImage(image: image, metadata: metadata)
+    }
+
+    private static func formatGPS(_ gps: [CFString: Any]?) -> String? {
+        guard let gps else { return nil }
+        let lat = gps[kCGImagePropertyGPSLatitude] as? Double
+            ?? (gps[kCGImagePropertyGPSLatitude] as? NSNumber)?.doubleValue
+        let lon = gps[kCGImagePropertyGPSLongitude] as? Double
+            ?? (gps[kCGImagePropertyGPSLongitude] as? NSNumber)?.doubleValue
+        guard let lat, let lon else { return nil }
+        let latRef = (gps[kCGImagePropertyGPSLatitudeRef] as? String) ?? "N"
+        let lonRef = (gps[kCGImagePropertyGPSLongitudeRef] as? String) ?? "E"
+        let signedLat = latRef.uppercased() == "S" ? -lat : lat
+        let signedLon = lonRef.uppercased() == "W" ? -lon : lon
+        return String(format: "%.5f, %.5f", signedLat, signedLon)
     }
 
     private static func integerProperty(_ props: [CFString: Any]?, _ key: CFString) -> Int? {
@@ -616,6 +1491,7 @@ final class FilePreviewPaneView: NSView {
             modeControl.setLabel(format.renderedLabel, forSegment: 1)
             displayMode = .source
             modeControl.selectedSegment = displayMode.rawValue
+            refreshPreviewControlAccessibility()
         } else {
             currentRichFormat = nil
             displayMode = .source
@@ -623,6 +1499,7 @@ final class FilePreviewPaneView: NSView {
         }
 
         applyDisplayMode()
+        updateCopyButtonVisibility()
     }
 
     /// Decides whether Formatted is worth offering without rendering the document.
@@ -632,6 +1509,16 @@ final class FilePreviewPaneView: NSView {
         switch format {
         case .markdown:
             return true
+        case .csv:
+            return CSVTablePreview.isCSV(fileName: item.name) && !trimmed.isEmpty
+        case .parquet:
+            return cachedParquetTableHTML != nil
+        case .email:
+            return true
+        case .plist, .chat:
+            return cachedStructuredHTML != nil || true
+        case .sqlite:
+            return cachedStructuredHTML != nil
         case .html:
             return trimmed.contains("<")
         case .svg:
@@ -656,25 +1543,97 @@ final class FilePreviewPaneView: NSView {
         }
 
         showSourceText(text)
+        updateCopyButtonVisibility()
     }
 
     private func showRenderedPreview(for item: FileItem, format: RichTextPreviewFormat, source: String) {
         let baseURL = previewBaseURL(for: item)
 
         switch format {
+        case .csv:
+            let html = cachedCSVTableHTML ?? CSVTablePreview.htmlDocument(from: source, title: item.name)
+            cachedCSVTableHTML = html
+            if showFormattedWebPreview(html: html, baseURL: baseURL) {
+                return
+            }
+            showSourceText(source)
+
+        case .parquet:
+            if let html = cachedParquetTableHTML, showFormattedWebPreview(html: html, baseURL: baseURL) {
+                return
+            }
+            showSourceText(source)
+
+        case .email:
+            if let html = cachedEmailHTML, showFormattedWebPreview(html: html, baseURL: baseURL) {
+                return
+            }
+            if let formatted = cachedEmailFormattedText {
+                showSourceText(formatted)
+            } else {
+                showSourceText(source)
+            }
+
+        case .plist, .sqlite, .chat:
+            if let html = cachedStructuredHTML, showFormattedWebPreview(html: html, baseURL: baseURL) {
+                return
+            }
+            showSourceText(source)
+
         case .markdown:
+            if !formattedWebFailed, showFormattedWebPreview(
+                html: FormattedPreviewHTML.htmlDocument(fromMarkdown: source)
+                    ?? FormattedPreviewHTML.wrapHTMLBody("<pre>\(source)</pre>"),
+                baseURL: baseURL
+            ) {
+                return
+            }
             if let attributed = RichTextPreviewRenderer.renderedMarkdown(source, baseURL: baseURL) {
-                showRenderedAttributedText(attributed)
+                installRenderedText(attributed)
             } else {
                 showSourceText(source)
             }
 
         case .html:
-            showHTMLPreview(for: item, source: source, baseURL: baseURL)
+            if !formattedWebFailed, showFormattedWebPreview(
+                html: FormattedPreviewHTML.htmlDocument(fromHTML: source),
+                baseURL: baseURL
+            ) {
+                return
+            }
+            showHTMLAttributedPreview(for: item, source: source, baseURL: baseURL)
 
         case .svg:
             showSVGPreview(for: previewContentURL(for: item), source: source)
         }
+    }
+
+  @discardableResult
+    private func showFormattedWebPreview(html: String, baseURL: URL) -> Bool {
+        guard !html.isEmpty else { return false }
+        hideAllContentViews()
+        setDocumentChrome(hidden: false)
+        setSubtitleVisible(false)
+        formattedWebView.reset()
+        formattedWebView.isHidden = false
+        formattedWebView.load(html: html, baseURL: baseURL)
+        return true
+    }
+
+    private func showHTMLAttributedPreview(for item: FileItem, source: String, baseURL: URL) {
+        if let attributed = RichTextPreviewRenderer.renderedHTML(source, baseURL: baseURL),
+           RichTextPreviewRenderer.hasVisibleText(attributed) {
+            installRenderedText(attributed)
+            return
+        }
+
+        placeholderView.configure(
+            icon: NSImage(systemSymbolName: "globe", accessibilityDescription: nil),
+            title: item.name,
+            message: "This page needs a web browser to display. Switch to Source to read the markup, or double-click to open it externally."
+        )
+        hideAllContentViews()
+        placeholderView.isHidden = false
     }
 
     private func previewContentURL(for item: FileItem) -> URL {
@@ -694,29 +1653,46 @@ final class FilePreviewPaneView: NSView {
         return item.url.deletingLastPathComponent()
     }
 
-    private func showHTMLPreview(for item: FileItem, source: String, baseURL: URL) {
-        if let attributed = RichTextPreviewRenderer.renderedHTML(source, baseURL: baseURL),
-           RichTextPreviewRenderer.hasVisibleText(attributed) {
-            showRenderedAttributedText(attributed)
-            return
-        }
-
-        placeholderView.configure(
-            icon: NSImage(systemSymbolName: "globe", accessibilityDescription: nil),
-            title: item.name,
-            message: "This page needs a web browser to display. Switch to Source to read the markup, or double-click to open it externally."
-        )
-        hideAllContentViews()
-        placeholderView.isHidden = false
-    }
-
     func refreshAppearance() {
         PreviewTheme.refreshSurfaceBackground(on: self)
         sourceScrollView.backgroundColor = PreviewTheme.sourceEditorBackground
         sourceCanvas.backgroundColor = PreviewTheme.sourceEditorBackground
+        sourceTextView.backgroundColor = PreviewTheme.sourceEditorBackground
         if !sourceScrollView.isHidden, let text = currentSourceText {
             applySourceHighlighting(text)
         }
+    }
+
+    private func refreshPreviewControlAccessibility() {
+        modeControl.setAccessibilityLabel("Preview mode")
+        modeControl.setAccessibilityRole(.tabGroup)
+        copyButton.setAccessibilityLabel("Copy source to clipboard")
+        copyButton.setAccessibilityRole(.button)
+        copyButton.setAccessibilityHelp("Copy the full source text or the current selection")
+    }
+
+    private func updateCopyButtonVisibility() {
+        let text = currentSourceText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        copyButton.isHidden = text.isEmpty
+        refreshPreviewControlAccessibility()
+    }
+
+    @objc private func copySourceToPasteboard() {
+        if !sourceUsesCanvas, !sourceScrollView.isHidden {
+            let range = sourceTextView.selectedRange()
+            if range.length > 0 {
+                let selected = (sourceTextView.string as NSString).substring(with: range)
+                if !selected.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(selected, forType: .string)
+                    return
+                }
+            }
+        }
+
+        guard let text = currentSourceText, !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -754,6 +1730,27 @@ final class FilePreviewPaneView: NSView {
         modeControl.isHidden = true
         modeControl.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        copyButton.translatesAutoresizingMaskIntoConstraints = false
+        copyButton.bezelStyle = .accessoryBarAction
+        copyButton.controlSize = .small
+        copyButton.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: "Copy")
+        copyButton.imagePosition = .imageOnly
+        copyButton.toolTip = "Copy source to clipboard"
+        copyButton.target = self
+        copyButton.action = #selector(copySourceToPasteboard)
+        copyButton.isHidden = true
+        copyButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        revealSecretsButton.translatesAutoresizingMaskIntoConstraints = false
+        revealSecretsButton.bezelStyle = .accessoryBarAction
+        revealSecretsButton.controlSize = .small
+        revealSecretsButton.font = .systemFont(ofSize: 11)
+        revealSecretsButton.target = self
+        revealSecretsButton.action = #selector(toggleRevealSecrets)
+        revealSecretsButton.isHidden = true
+        revealSecretsButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        refreshPreviewControlAccessibility()
+
         encodingPopup.translatesAutoresizingMaskIntoConstraints = false
         encodingPopup.controlSize = .small
         encodingPopup.font = .systemFont(ofSize: 11)
@@ -768,8 +1765,10 @@ final class FilePreviewPaneView: NSView {
         contentContainer.wantsLayer = true
         contentContainer.layer?.masksToBounds = true
 
-        configureSourceCanvasScroll(sourceScrollView, canvas: sourceCanvas)
+        configureSourceTextScroll(sourceScrollView, textView: sourceTextView)
         configureRenderedTextScroll(renderedScrollView, textView: renderedTextView)
+        configurePDFPreview()
+        configureFormattedWebView()
 
         imageScrollView.translatesAutoresizingMaskIntoConstraints = false
         imageScrollView.hasVerticalScroller = true
@@ -790,6 +1789,8 @@ final class FilePreviewPaneView: NSView {
         svgImageView.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
 
         placeholderView.translatesAutoresizingMaskIntoConstraints = false
+        diffPane.translatesAutoresizingMaskIntoConstraints = false
+        diffPane.isHidden = true
 
         imageInspector.translatesAutoresizingMaskIntoConstraints = false
         imageInspector.isHidden = true
@@ -801,6 +1802,8 @@ final class FilePreviewPaneView: NSView {
         headerControls.detachesHiddenViews = true
         headerControls.translatesAutoresizingMaskIntoConstraints = false
         headerControls.addArrangedSubview(modeControl)
+        headerControls.addArrangedSubview(revealSecretsButton)
+        headerControls.addArrangedSubview(copyButton)
         headerControls.addArrangedSubview(encodingPopup)
 
         addSubview(fileIconView)
@@ -812,9 +1815,12 @@ final class FilePreviewPaneView: NSView {
         addSubview(imageInspector)
         contentContainer.addSubview(sourceScrollView)
         contentContainer.addSubview(renderedScrollView)
+        contentContainer.addSubview(formattedWebView)
+        contentContainer.addSubview(pdfStripContainer)
         contentContainer.addSubview(imageScrollView)
         contentContainer.addSubview(svgImageView)
         contentContainer.addSubview(placeholderView)
+        contentContainer.addSubview(diffPane)
 
         separatorToSubtitle = topSeparator.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 8)
         separatorToTitle = topSeparator.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 10)
@@ -855,6 +1861,16 @@ final class FilePreviewPaneView: NSView {
             renderedScrollView.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
             renderedScrollView.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
 
+            formattedWebView.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+            formattedWebView.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            formattedWebView.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            formattedWebView.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+
+            pdfStripContainer.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+            pdfStripContainer.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            pdfStripContainer.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            pdfStripContainer.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+
             imageScrollView.topAnchor.constraint(equalTo: contentContainer.topAnchor),
             imageScrollView.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
             imageScrollView.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
@@ -869,6 +1885,11 @@ final class FilePreviewPaneView: NSView {
             placeholderView.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
             placeholderView.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
             placeholderView.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+
+            diffPane.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+            diffPane.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            diffPane.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            diffPane.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
 
             imageInspector.topAnchor.constraint(equalTo: topAnchor),
             imageInspector.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -902,7 +1923,7 @@ final class FilePreviewPaneView: NSView {
         showPlaceholder(message: "Click a file in the list to inspect it here.")
     }
 
-    private func configureSourceCanvasScroll(_ scrollView: NSScrollView, canvas: SourceCanvasView) {
+    private func configureSourceTextScroll(_ scrollView: NSScrollView, textView: PreviewTextView) {
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
@@ -911,9 +1932,68 @@ final class FilePreviewPaneView: NSView {
         scrollView.drawsBackground = true
         scrollView.backgroundColor = PreviewTheme.sourceEditorBackground
         scrollView.contentView.drawsBackground = false
-        canvas.autoresizingMask = [.width]
-        canvas.backgroundColor = PreviewTheme.sourceEditorBackground
-        scrollView.documentView = canvas
+
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = true
+        textView.usesAdaptiveColorMappingForDarkAppearance = false
+        textView.drawsBackground = true
+        textView.backgroundColor = PreviewTheme.sourceEditorBackground
+        textView.font = PreviewTheme.sourceEditorFont
+        textView.textContainerInset = NSSize(width: 8, height: 8)
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = true
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.lineBreakMode = .byWordWrapping
+        textView.autoresizingMask = [.width]
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+
+        sourceCanvas.autoresizingMask = [.width]
+        sourceCanvas.backgroundColor = PreviewTheme.sourceEditorBackground
+        scrollView.documentView = textView
+    }
+
+    private func configureFormattedWebView() {
+        formattedWebView.translatesAutoresizingMaskIntoConstraints = false
+        formattedWebView.isHidden = true
+    }
+
+    private func configurePDFPreview() {
+        pdfStripContainer.translatesAutoresizingMaskIntoConstraints = false
+        pdfStripContainer.isHidden = true
+
+        pdfThumbnailScrollView.translatesAutoresizingMaskIntoConstraints = false
+        pdfThumbnailScrollView.hasHorizontalScroller = true
+        pdfThumbnailScrollView.hasVerticalScroller = false
+        pdfThumbnailScrollView.autohidesScrollers = true
+        pdfThumbnailScrollView.borderType = .noBorder
+        pdfThumbnailScrollView.drawsBackground = false
+        pdfThumbnailView.backgroundColor = .clear
+
+        pdfScrollView.translatesAutoresizingMaskIntoConstraints = false
+        pdfScrollView.hasVerticalScroller = true
+        pdfScrollView.hasHorizontalScroller = false
+        pdfScrollView.autohidesScrollers = true
+        pdfScrollView.borderType = .noBorder
+        pdfScrollView.drawsBackground = false
+        pdfScrollView.documentView = pdfView
+
+        pdfStripContainer.addSubview(pdfThumbnailScrollView)
+        pdfStripContainer.addSubview(pdfScrollView)
+        pdfThumbnailScrollView.documentView = pdfThumbnailView
+
+        NSLayoutConstraint.activate([
+            pdfThumbnailScrollView.topAnchor.constraint(equalTo: pdfStripContainer.topAnchor),
+            pdfThumbnailScrollView.leadingAnchor.constraint(equalTo: pdfStripContainer.leadingAnchor),
+            pdfThumbnailScrollView.trailingAnchor.constraint(equalTo: pdfStripContainer.trailingAnchor),
+            pdfThumbnailScrollView.heightAnchor.constraint(equalToConstant: 88),
+
+            pdfScrollView.topAnchor.constraint(equalTo: pdfThumbnailScrollView.bottomAnchor),
+            pdfScrollView.leadingAnchor.constraint(equalTo: pdfStripContainer.leadingAnchor),
+            pdfScrollView.trailingAnchor.constraint(equalTo: pdfStripContainer.trailingAnchor),
+            pdfScrollView.bottomAnchor.constraint(equalTo: pdfStripContainer.bottomAnchor)
+        ])
     }
 
     private func configureRenderedTextScroll(_ scrollView: NSScrollView, textView: NSTextView) {
@@ -943,8 +2023,14 @@ final class FilePreviewPaneView: NSView {
     }
 
     @objc private func modeChanged() {
-        guard modeControl.selectedSegment >= 0,
-              let mode = FilePreviewDisplayMode(rawValue: modeControl.selectedSegment) else { return }
+        guard modeControl.selectedSegment >= 0 else { return }
+        if officePreviewActive,
+           let officeMode = OfficePreviewDisplayMode(rawValue: modeControl.selectedSegment) {
+            officeDisplayMode = officeMode
+            applyOfficeDisplayMode()
+            return
+        }
+        guard let mode = FilePreviewDisplayMode(rawValue: modeControl.selectedSegment) else { return }
         displayMode = mode
         applyDisplayMode()
     }
@@ -972,9 +2058,24 @@ final class FilePreviewPaneView: NSView {
             "ppt", "pptx", "pptm", "potx", "potm", "ppsx", "ppsm",
             "odt", "ott", "ods", "ots", "odp", "otp",
             "rtf", "rtfd", "pages", "numbers", "key", "keynote",
-            "psd", "ai", "eps"
+            "psd", "ai", "eps",
+            "ttf", "otf", "ttc", "woff", "woff2",
+            "usdz", "reality", "stl", "obj", "ply", "dae", "fbx"
         ]
-        return known.contains(ext)
+        if known.contains(ext) { return true }
+        if let type = UTType(filenameExtension: ext), type.conforms(to: .font) {
+            return true
+        }
+        return false
+    }
+
+    private static func isSystemQuickLookAsset(fileName: String) -> Bool {
+        let ext = URL(fileURLWithPath: fileName).pathExtension.lowercased()
+        let fontModel: Set<String> = [
+            "ttf", "otf", "ttc", "woff", "woff2",
+            "usdz", "reality", "stl", "obj", "ply", "dae", "fbx"
+        ]
+        return fontModel.contains(ext)
     }
 
     @discardableResult
@@ -987,15 +2088,39 @@ final class FilePreviewPaneView: NSView {
         return true
     }
 
-    private func showRenderedAttributedText(_ attributed: NSAttributedString) {
+    private func installRenderedText(_ attributed: NSAttributedString) {
         hideAllContentViews()
-        // Formatted markdown/HTML also fails to composite as NSTextView text in Quick Look.
-        // Reuse the bitmap source canvas so the rendered text is visible.
+        setDocumentChrome(hidden: false)
+        setSubtitleVisible(false)
+        renderedScrollView.isHidden = false
+        layoutSubtreeIfNeeded()
+        renderedTextView.resetCompositeState()
+        renderedTextView.textStorage?.setAttributedString(attributed)
+        layoutRenderedTextView()
+        renderedTextView.scrollToBeginningOfDocument(nil)
+        scheduleRenderedCompositeCheck(attributed)
+    }
+
+    private func scheduleRenderedCompositeCheck(_ attributed: NSAttributedString) {
+        let token = highlightToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.highlightToken == token else { return }
+            guard !self.renderedScrollView.isHidden else { return }
+            if attributed.length > 0,
+               self.renderedTextView.needsBitmapFallback(for: attributed) {
+                self.fallbackRenderedTextToCanvas(attributed)
+            }
+        }
+    }
+
+    private func fallbackRenderedTextToCanvas(_ attributed: NSAttributedString) {
+        sourceUsesCanvas = true
+        hideAllContentViews()
         sourceScrollView.isHidden = false
+        sourceScrollView.documentView = sourceCanvas
         layoutSubtreeIfNeeded()
         let width = max(sourceScrollView.contentSize.width, sourceScrollView.bounds.width, 1)
         sourceCanvas.display(attributed, width: width)
-        contentContainer.addSubview(sourceScrollView, positioned: .above, relativeTo: nil)
         sourceScrollView.contentView.scroll(to: .zero)
         sourceScrollView.reflectScrolledClipView(sourceScrollView.contentView)
     }
@@ -1016,6 +2141,7 @@ final class FilePreviewPaneView: NSView {
         if hidden {
             modeControl.isHidden = true
             encodingPopup.isHidden = true
+            revealSecretsButton.isHidden = true
         }
     }
 
@@ -1026,8 +2152,28 @@ final class FilePreviewPaneView: NSView {
     }
 
     private func applySourceHighlighting(_ text: String) {
+        if hexPreviewActive {
+            let foreground = SourceSyntaxHighlighter.foregroundColor(for: effectiveAppearance)
+            installSourceText(NSAttributedString(string: text, attributes: [
+                .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+                .foregroundColor: foreground
+            ]))
+            return
+        }
+
         let appearance = effectiveAppearance
         let fileName = currentItem?.name ?? ""
+        let displayText: String
+        if EnvSecretsRedactor.isEnvFile(fileName: fileName) {
+            pendingEnvSourceText = text
+            revealSecretsButton.isHidden = false
+            revealSecretsButton.title = revealEnvSecrets ? "Hide secrets" : "Reveal secrets"
+            displayText = revealEnvSecrets ? text : EnvSecretsRedactor.redact(text)
+        } else {
+            pendingEnvSourceText = nil
+            revealSecretsButton.isHidden = true
+            displayText = text
+        }
         let foreground = SourceSyntaxHighlighter.foregroundColor(for: appearance)
         sourceScrollView.backgroundColor = PreviewTheme.sourceEditorBackground
         sourceCanvas.backgroundColor = PreviewTheme.sourceEditorBackground
@@ -1035,14 +2181,14 @@ final class FilePreviewPaneView: NSView {
         let token = UUID()
         highlightToken = token
 
-        if text.count > 60_000 {
-            let plain = NSAttributedString(string: text, attributes: [
+        if displayText.count > 60_000 {
+            let plain = NSAttributedString(string: displayText, attributes: [
                 .font: PreviewTheme.sourceEditorFont,
                 .foregroundColor: foreground
             ])
             installSourceText(plain)
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let highlighted = SourceSyntaxHighlighter.highlight(text, fileName: fileName, appearance: appearance)
+                let highlighted = SourceSyntaxHighlighter.highlight(displayText, fileName: fileName, appearance: appearance)
                 DispatchQueue.main.async {
                     guard let self, self.highlightToken == token else { return }
                     self.installSourceText(highlighted)
@@ -1051,26 +2197,46 @@ final class FilePreviewPaneView: NSView {
             return
         }
 
-        installSourceText(SourceSyntaxHighlighter.highlight(text, fileName: fileName, appearance: appearance))
+        installSourceText(SourceSyntaxHighlighter.highlight(displayText, fileName: fileName, appearance: appearance))
+    }
+
+    @objc private func toggleRevealSecrets() {
+        revealEnvSecrets.toggle()
+        if let pending = pendingEnvSourceText {
+            applySourceHighlighting(pending)
+        } else if let text = currentSourceText {
+            applySourceHighlighting(text)
+        }
     }
 
     private func installSourceText(_ text: NSAttributedString) {
-        let width = max(sourceScrollView.contentSize.width, sourceScrollView.bounds.width, 1)
-        sourceCanvas.display(text, width: width)
+        if sourceUsesCanvas {
+            sourceScrollView.documentView = sourceCanvas
+            let width = max(sourceScrollView.contentSize.width, sourceScrollView.bounds.width, 1)
+            sourceCanvas.display(text, width: width)
+            return
+        }
+
+        sourceScrollView.documentView = sourceTextView
+        sourceTextView.resetCompositeState()
+        sourceTextView.textStorage?.setAttributedString(text)
+        layoutSourceTextView()
+        scheduleSourceCompositeCheck(text)
         // #region agent log
         let color = text.length > 0 ? text.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor : nil
         let rgb = color?.usingColorSpace(.sRGB)
         AgentDebugLog.write(
             location: "FilePreviewPaneView.installSourceText",
-            message: "source canvas installed",
+            message: "source text view installed",
             hypothesisId: "H16",
             data: [
                 "chars": text.length,
-                "frameW": sourceCanvas.frame.width,
-                "frameH": sourceCanvas.frame.height,
+                "frameW": sourceTextView.frame.width,
+                "frameH": sourceTextView.frame.height,
                 "clipW": sourceScrollView.contentSize.width,
                 "boundsW": sourceScrollView.bounds.width,
                 "hidden": sourceScrollView.isHidden,
+                "canvasFallback": sourceUsesCanvas,
                 "red": rgb?.redComponent ?? -1,
                 "green": rgb?.greenComponent ?? -1,
                 "blue": rgb?.blueComponent ?? -1
@@ -1079,15 +2245,61 @@ final class FilePreviewPaneView: NSView {
         // #endregion
     }
 
+    private func scheduleSourceCompositeCheck(_ text: NSAttributedString) {
+        let token = highlightToken
+        sourceTextView.needsDisplay = true
+        layoutSourceTextView()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.evaluateSourceCompositeFallback(text, token: token, isFinal: false)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.evaluateSourceCompositeFallback(text, token: token, isFinal: true)
+        }
+    }
+
+    private func evaluateSourceCompositeFallback(_ text: NSAttributedString, token: UUID, isFinal: Bool) {
+        guard highlightToken == token else { return }
+        guard !sourceScrollView.isHidden, !sourceUsesCanvas else { return }
+        guard text.length > 0 else { return }
+        let needsFallback = sourceTextView.needsBitmapFallback(for: text)
+        if needsFallback, isFinal {
+            sourceUsesCanvas = true
+            installSourceText(text)
+        } else if needsFallback {
+            sourceTextView.needsDisplay = true
+            layoutSourceTextView()
+        }
+    }
+
+    private func layoutSourceTextView() {
+        let clipWidth = sourceScrollView.contentSize.width
+        let width = max(clipWidth, sourceScrollView.bounds.width)
+        guard width > 1, let container = sourceTextView.textContainer, let manager = sourceTextView.layoutManager else { return }
+        container.containerSize = NSSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        manager.ensureLayout(for: container)
+        let used = manager.usedRect(for: container)
+        let height = max(ceil(used.height) + sourceTextView.textContainerInset.height * 2 + 16, sourceScrollView.contentSize.height)
+        let next = NSRect(x: 0, y: 0, width: width, height: height)
+        if abs(sourceTextView.frame.width - next.width) > 0.5 || abs(sourceTextView.frame.height - next.height) > 0.5 {
+            sourceTextView.frame = next
+        }
+        sourceTextView.needsDisplay = true
+    }
+
     private var isLayingOutText = false
 
     override func layout() {
         super.layout()
         guard !isLayingOutText else { return }
         isLayingOutText = true
-        if !sourceScrollView.isHidden, let text = sourceCanvas.attributedText {
-            let width = max(sourceScrollView.contentSize.width, sourceScrollView.bounds.width, 1)
-            sourceCanvas.display(text, width: width)
+        if !sourceScrollView.isHidden {
+            if sourceUsesCanvas, let text = sourceCanvas.attributedText {
+                let width = max(sourceScrollView.contentSize.width, sourceScrollView.bounds.width, 1)
+                sourceCanvas.display(text, width: width)
+            } else if !sourceUsesCanvas {
+                layoutSourceTextView()
+            }
         }
         if !renderedScrollView.isHidden {
             layoutRenderedTextView()
@@ -1138,12 +2350,14 @@ final class FilePreviewPaneView: NSView {
         setDocumentChrome(hidden: false)
         setSubtitleVisible(false)
         encodingPopup.isHidden = false
+        sourceUsesCanvas = false
         sourceScrollView.isHidden = false
         layoutSubtreeIfNeeded()
         applySourceHighlighting(text)
         contentContainer.addSubview(sourceScrollView, positioned: .above, relativeTo: nil)
         sourceScrollView.contentView.scroll(to: .zero)
         sourceScrollView.reflectScrolledClipView(sourceScrollView.contentView)
+        updateCopyButtonVisibility()
     }
 
     private func hideAllContentViews() {
@@ -1151,12 +2365,16 @@ final class FilePreviewPaneView: NSView {
         playerView.isHidden = true
         sourceScrollView.isHidden = true
         renderedScrollView.isHidden = true
+        formattedWebView.isHidden = true
+        pdfStripContainer.isHidden = true
         imageScrollView.isHidden = true
         svgImageView.isHidden = true
         qlPreviewView?.isHidden = true
         placeholderView.isHidden = true
         imageInspector.isHidden = true
         encodingPopup.isHidden = true
+        diffPane.isHidden = true
+        pdfView.document = nil
     }
 
     private func showPlaceholder(message: String) {
@@ -1241,6 +2459,11 @@ struct ImageFileMetadata {
     var pixelWidth: Int?
     var pixelHeight: Int?
     var profileName: String?
+    var cameraMake: String?
+    var cameraModel: String?
+    var captureDate: String?
+    var lensModel: String?
+    var gpsSummary: String?
 }
 
 private final class ImageInspectorView: NSView {
@@ -1251,6 +2474,10 @@ private final class ImageInspectorView: NSView {
     private let imageView = NSImageView()
     private let dimensionsLabel = NSTextField(labelWithString: "")
     private let profileLabel = NSTextField(labelWithString: "")
+    private let cameraLabel = NSTextField(labelWithString: "")
+    private let dateLabel = NSTextField(labelWithString: "")
+    private let lensLabel = NSTextField(labelWithString: "")
+    private let gpsLabel = NSTextField(labelWithString: "")
     private var displayedImage: NSImage?
 
     override init(frame frameRect: NSRect) {
@@ -1279,6 +2506,24 @@ private final class ImageInspectorView: NSView {
         dimensionsLabel.stringValue = "Dimensions:  \(dimensionSpaced)"
         let profile = metadata.profileName?.trimmingCharacters(in: .whitespacesAndNewlines)
         profileLabel.stringValue = "Color profile:  \((profile?.isEmpty == false) ? profile! : "—")"
+
+        let cameraParts = [metadata.cameraMake, metadata.cameraModel]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        cameraLabel.stringValue = "Camera:  \(cameraParts.isEmpty ? "—" : cameraParts.joined(separator: " "))"
+        cameraLabel.isHidden = cameraParts.isEmpty
+
+        let date = metadata.captureDate?.trimmingCharacters(in: .whitespacesAndNewlines)
+        dateLabel.stringValue = "Captured:  \((date?.isEmpty == false) ? date! : "—")"
+        dateLabel.isHidden = date?.isEmpty != false
+
+        let lens = metadata.lensModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        lensLabel.stringValue = "Lens:  \((lens?.isEmpty == false) ? lens! : "—")"
+        lensLabel.isHidden = lens?.isEmpty != false
+
+        let gps = metadata.gpsSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        gpsLabel.stringValue = "GPS:  \((gps?.isEmpty == false) ? gps! : "—")"
+        gpsLabel.isHidden = gps?.isEmpty != false
 
         displayedImage = image
         imageView.image = image
@@ -1334,12 +2579,24 @@ private final class ImageInspectorView: NSView {
         profileLabel.textColor = .secondaryLabelColor
         profileLabel.backgroundColor = .clear
 
+        for label in [cameraLabel, dateLabel, lensLabel, gpsLabel] {
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.font = .systemFont(ofSize: 12)
+            label.textColor = .secondaryLabelColor
+            label.backgroundColor = .clear
+            label.lineBreakMode = .byTruncatingMiddle
+        }
+
         addSubview(iconView)
         addSubview(nameLabel)
         addSubview(detailLabel)
         addSubview(imageWell)
         addSubview(dimensionsLabel)
         addSubview(profileLabel)
+        addSubview(cameraLabel)
+        addSubview(dateLabel)
+        addSubview(lensLabel)
+        addSubview(gpsLabel)
 
         NSLayoutConstraint.activate([
             iconView.topAnchor.constraint(equalTo: topAnchor, constant: 16),
@@ -1366,7 +2623,23 @@ private final class ImageInspectorView: NSView {
 
             profileLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             profileLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
-            profileLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16)
+            profileLabel.bottomAnchor.constraint(equalTo: cameraLabel.topAnchor, constant: -3),
+
+            cameraLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            cameraLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+            cameraLabel.bottomAnchor.constraint(equalTo: dateLabel.topAnchor, constant: -3),
+
+            dateLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            dateLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+            dateLabel.bottomAnchor.constraint(equalTo: lensLabel.topAnchor, constant: -3),
+
+            lensLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            lensLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+            lensLabel.bottomAnchor.constraint(equalTo: gpsLabel.topAnchor, constant: -3),
+
+            gpsLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            gpsLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
+            gpsLabel.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -16)
         ])
     }
 }
@@ -1539,6 +2812,21 @@ private final class PreviewTextView: NSTextView {
     override var wantsUpdateLayer: Bool { false }
 
     private var drawLogCount = 0
+    private(set) var lastDrawGlyphCount = 0
+    private(set) var drawPasses = 0
+
+    func resetCompositeState() {
+        lastDrawGlyphCount = 0
+        drawPasses = 0
+    }
+
+    func needsBitmapFallback(for text: NSAttributedString) -> Bool {
+        guard let manager = layoutManager, let container = textContainer else { return text.length > 0 }
+        manager.ensureLayout(for: container)
+        if text.length > 0, manager.numberOfGlyphs == 0 { return true }
+        if drawPasses > 0, text.length > 0, lastDrawGlyphCount == 0 { return true }
+        return false
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         if drawsBackground {
@@ -1550,6 +2838,8 @@ private final class PreviewTextView: NSTextView {
         let origin = textContainerOrigin
         let containerRect = dirtyRect.offsetBy(dx: -origin.x, dy: -origin.y).insetBy(dx: -2, dy: -2)
         let glyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+        lastDrawGlyphCount = glyphRange.length
+        drawPasses += 1
         if drawLogCount < 4 {
             drawLogCount += 1
             let color = (textStorage?.length ?? 0) > 0
@@ -1588,6 +2878,126 @@ private final class PreviewTextView: NSTextView {
         }
         // #endregion
         super.draw(dirtyRect)
+    }
+}
+
+private final class SideBySideDiffView: NSView {
+    private let leftHeader = NSTextField(labelWithString: "")
+    private let rightHeader = NSTextField(labelWithString: "")
+    private let separator = NSBox()
+    private let leftScroll = NSScrollView()
+    private let rightScroll = NSScrollView()
+    private let leftText = NSTextView()
+    private let rightText = NSTextView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func showLoading(leftTitle: String, rightTitle: String) {
+        leftHeader.stringValue = leftTitle
+        rightHeader.stringValue = rightTitle
+        leftText.string = "Loading…"
+        rightText.string = "Loading…"
+    }
+
+    func display(rows: [TextDiffEngine.Row], leftTitle: String, rightTitle: String) {
+        leftHeader.stringValue = leftTitle
+        rightHeader.stringValue = rightTitle
+
+        let font = PreviewTheme.sourceEditorFont
+        let left = NSMutableAttributedString()
+        let right = NSMutableAttributedString()
+
+        for row in rows {
+            let leftLine = row.left ?? ""
+            let rightLine = row.right ?? ""
+            let (leftColor, rightColor) = colors(for: row.kind)
+            left.append(NSAttributedString(string: leftLine + "\n", attributes: [.font: font, .foregroundColor: leftColor]))
+            right.append(NSAttributedString(string: rightLine + "\n", attributes: [.font: font, .foregroundColor: rightColor]))
+        }
+
+        leftText.textStorage?.setAttributedString(left)
+        rightText.textStorage?.setAttributedString(right)
+        leftScroll.contentView.scroll(to: .zero)
+        rightScroll.contentView.scroll(to: .zero)
+    }
+
+    private func colors(for kind: TextDiffEngine.Row.Kind) -> (NSColor, NSColor) {
+        switch kind {
+        case .same:
+            return (.labelColor, .labelColor)
+        case .leftOnly:
+            return (NSColor.systemRed, .tertiaryLabelColor)
+        case .rightOnly:
+            return (.tertiaryLabelColor, NSColor.systemGreen)
+        case .changed:
+            return (NSColor.systemOrange, NSColor.systemTeal)
+        }
+    }
+
+    private func setup() {
+        wantsLayer = true
+        PreviewTheme.applySurfaceBackground(to: self)
+        leftHeader.font = .systemFont(ofSize: 11, weight: .semibold)
+        rightHeader.font = .systemFont(ofSize: 11, weight: .semibold)
+        leftHeader.lineBreakMode = .byTruncatingMiddle
+        rightHeader.lineBreakMode = .byTruncatingMiddle
+
+        for (header, scroll, text) in [(leftHeader, leftScroll, leftText), (rightHeader, rightScroll, rightText)] {
+            header.translatesAutoresizingMaskIntoConstraints = false
+            scroll.translatesAutoresizingMaskIntoConstraints = false
+            scroll.hasVerticalScroller = true
+            scroll.hasHorizontalScroller = true
+            scroll.autohidesScrollers = true
+            scroll.borderType = .noBorder
+            scroll.drawsBackground = true
+            scroll.backgroundColor = PreviewTheme.sourceEditorBackground
+            text.isEditable = false
+            text.isSelectable = true
+            text.isRichText = true
+            text.font = PreviewTheme.sourceEditorFont
+            text.backgroundColor = PreviewTheme.sourceEditorBackground
+            text.isVerticallyResizable = true
+            text.isHorizontallyResizable = true
+            text.textContainer?.widthTracksTextView = false
+            text.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            scroll.documentView = text
+            addSubview(header)
+            addSubview(scroll)
+        }
+
+        separator.boxType = .separator
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(separator)
+
+        NSLayoutConstraint.activate([
+            leftHeader.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            leftHeader.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            leftHeader.trailingAnchor.constraint(equalTo: separator.leadingAnchor, constant: -6),
+
+            rightHeader.topAnchor.constraint(equalTo: topAnchor, constant: 6),
+            rightHeader.leadingAnchor.constraint(equalTo: separator.trailingAnchor, constant: 6),
+            rightHeader.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+
+            separator.topAnchor.constraint(equalTo: topAnchor, constant: 4),
+            separator.bottomAnchor.constraint(equalTo: bottomAnchor),
+            separator.centerXAnchor.constraint(equalTo: centerXAnchor),
+            separator.widthAnchor.constraint(equalToConstant: 1),
+
+            leftScroll.topAnchor.constraint(equalTo: leftHeader.bottomAnchor, constant: 4),
+            leftScroll.leadingAnchor.constraint(equalTo: leadingAnchor),
+            leftScroll.trailingAnchor.constraint(equalTo: separator.leadingAnchor),
+            leftScroll.bottomAnchor.constraint(equalTo: bottomAnchor),
+
+            rightScroll.topAnchor.constraint(equalTo: rightHeader.bottomAnchor, constant: 4),
+            rightScroll.leadingAnchor.constraint(equalTo: separator.trailingAnchor),
+            rightScroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            rightScroll.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
     }
 }
 

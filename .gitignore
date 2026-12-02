@@ -1,5 +1,6 @@
 # Xcode
 DerivedData/
+.derivedData/
 build/
 *.xcuserstate
 xcuserdata/
@@ -56,3 +57,7 @@ brag-output/
 
 # Bundled binaries (obtain via scripts/fetch-7zz.sh)
 Vendor/7zz/
+
+# iCloud Drive conflict copies (e.g. "Foo 2.swift")
+*[[:space:]]2.*
+*[[:space:]]2

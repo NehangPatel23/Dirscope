@@ -19,6 +19,8 @@ struct ContentView: View {
                     QuickLookPageView()
                 case .extensionSetup:
                     ExtensionPageView()
+                case .library:
+                    LibraryPageView()
                 case .appearance:
                     AppearancePageView()
                 case .behaviors:
@@ -37,6 +39,7 @@ struct ContentView: View {
 
 enum AppSection: String, CaseIterable, Identifiable {
     case dashboard
+    case library
     case introduction
     case quickLook
     case extensionSetup
@@ -49,6 +52,7 @@ enum AppSection: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .dashboard: return "Dashboard"
+        case .library: return "Library"
         case .introduction: return "Introduction"
         case .quickLook: return "Quick Look"
         case .extensionSetup: return "Extension"
@@ -61,6 +65,7 @@ enum AppSection: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .dashboard: return "speedometer"
+        case .library: return "books.vertical"
         case .introduction: return "text.book.closed"
         case .quickLook: return "eye"
         case .extensionSetup: return "puzzlepiece.extension"

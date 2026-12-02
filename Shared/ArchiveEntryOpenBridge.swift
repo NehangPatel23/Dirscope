@@ -98,18 +98,26 @@ enum ArchiveEntryOpenBridge {
     @discardableResult
     static func reinstallBackgroundOpenHelper() -> Bool {
         guard !SharedPreferencesStore.isQuickLookExtension else { return false }
-        guard let helperURL = resolvedHelperExecutableURL() else { return false }
+        guard let appURL = resolvedHelperAppURL() else { return false }
 
-        let plistURL = launchAgentPlistURL()
+        let plistURL = launchAgentPlistURL
         do {
             try FileManager.default.createDirectory(
                 at: plistURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
 
+            // Launch via `open -na` so Login Items attribute the helper to Dirscope.app
+            // instead of showing a duplicate raw "exec" entry for Contents/MacOS/Dirscope.
             let plist: [String: Any] = [
                 "Label": launchAgentLabel,
-                "ProgramArguments": [helperURL.path, backgroundHelperArgument],
+                "ProgramArguments": [
+                    "/usr/bin/open",
+                    "-na",
+                    appURL.path,
+                    "--args",
+                    backgroundHelperArgument
+                ],
                 "RunAtLoad": true,
                 "ProcessType": "Background"
             ]
@@ -127,33 +135,34 @@ enum ArchiveEntryOpenBridge {
     }
 
     static func isLaunchAgentInstalled() -> Bool {
-        FileManager.default.fileExists(atPath: launchAgentPlistURL().path)
+        FileManager.default.fileExists(atPath: launchAgentPlistURL.path)
     }
 
     static func isBackgroundHelperRunning() -> Bool {
         isBackgroundHelperProcessRunning()
     }
 
-    private static func launchAgentPlistURL() -> URL {
+    static var launchAgentPlistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/\(launchAgentLabel).plist")
     }
 
-    private static func resolvedHelperExecutableURL() -> URL? {
-        let bundleExecutable = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/MacOS/Dirscope")
-        if FileManager.default.isExecutableFile(atPath: bundleExecutable.path) {
-            return bundleExecutable
-        }
-
-        let installed = URL(fileURLWithPath: "/Applications/Dirscope.app/Contents/MacOS/Dirscope")
-        if FileManager.default.isExecutableFile(atPath: installed.path) {
+    private static func resolvedHelperAppURL() -> URL? {
+        let installed = URL(fileURLWithPath: "/Applications/Dirscope.app")
+        if FileManager.default.fileExists(atPath: installed.path) {
             return installed
         }
 
-        return NSWorkspace.shared
-            .urlForApplication(withBundleIdentifier: hostBundleIdentifier)?
-            .appendingPathComponent("Contents/MacOS/Dirscope")
+        let bundleURL = Bundle.main.bundleURL
+        if bundleURL.pathExtension == "app" {
+            return bundleURL
+        }
+
+        return NSWorkspace.shared.urlForApplication(withBundleIdentifier: hostBundleIdentifier)
+    }
+
+    private static func resolvedHelperExecutableURL() -> URL? {
+        resolvedHelperAppURL()?.appendingPathComponent("Contents/MacOS/Dirscope")
     }
 
     @discardableResult

@@ -4,7 +4,7 @@ struct AppSidebar: View {
     @Binding var selection: AppSection
     @State private var hovered: AppSection?
 
-    private let primary: [AppSection] = [.dashboard, .appearance, .behaviors, .about]
+    private let primary: [AppSection] = [.dashboard, .library, .appearance, .behaviors, .about]
     private let guide: [AppSection] = [.introduction, .quickLook, .extensionSetup]
 
     var body: some View {

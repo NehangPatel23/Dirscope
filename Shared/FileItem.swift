@@ -14,11 +14,23 @@ struct FileItem: Identifiable, Hashable {
     let relativePath: String
     let pixelWidth: Int?
     let pixelHeight: Int?
+    let tagNames: [String]?
+    let ownerAccountName: String?
+    let posixPermissions: Int?
+    let isSymbolicLink: Bool
+    let symlinkTarget: String?
     let isArchiveEntry: Bool
+    let listingContext: PartialListingContext?
+    let folderSizePending: Bool
 
     var id: String {
-        isArchiveEntry ? "\(url.path)|\(relativePath)" : url.path
+        if let listingContext, isLoadMoreRow {
+            return "load-more|\(listingContext.cacheKey)"
+        }
+        return isArchiveEntry ? "\(url.path)|\(relativePath)" : url.path
     }
+
+    var isLoadMoreRow: Bool { listingContext != nil }
 
     init(
         url: URL,
@@ -33,7 +45,14 @@ struct FileItem: Identifiable, Hashable {
         relativePath: String = "",
         pixelWidth: Int? = nil,
         pixelHeight: Int? = nil,
-        isArchiveEntry: Bool = false
+        tagNames: [String]? = nil,
+        ownerAccountName: String? = nil,
+        posixPermissions: Int? = nil,
+        isSymbolicLink: Bool = false,
+        symlinkTarget: String? = nil,
+        isArchiveEntry: Bool = false,
+        listingContext: PartialListingContext? = nil,
+        folderSizePending: Bool = false
     ) {
         self.url = url
         self.name = name
@@ -47,11 +66,96 @@ struct FileItem: Identifiable, Hashable {
         self.relativePath = relativePath.isEmpty ? name : relativePath
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
+        self.tagNames = tagNames
+        self.ownerAccountName = ownerAccountName
+        self.posixPermissions = posixPermissions
+        self.isSymbolicLink = isSymbolicLink
+        self.symlinkTarget = symlinkTarget
         self.isArchiveEntry = isArchiveEntry
+        self.listingContext = listingContext
+        self.folderSizePending = folderSizePending
+    }
+
+    func withUpdatedSize(_ size: Int64?, pending: Bool) -> FileItem {
+        FileItem(
+            url: url,
+            name: name,
+            isDirectory: isDirectory,
+            size: size,
+            modificationDate: modificationDate,
+            creationDate: creationDate,
+            contentAccessDate: contentAccessDate,
+            addedToDirectoryDate: addedToDirectoryDate,
+            kind: kind,
+            relativePath: relativePath,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            tagNames: tagNames,
+            ownerAccountName: ownerAccountName,
+            posixPermissions: posixPermissions,
+            isSymbolicLink: isSymbolicLink,
+            symlinkTarget: symlinkTarget,
+            isArchiveEntry: isArchiveEntry,
+            listingContext: listingContext,
+            folderSizePending: pending
+        )
+    }
+
+    func withPixelDimensions(width: Int?, height: Int?) -> FileItem {
+        FileItem(
+            url: url,
+            name: name,
+            isDirectory: isDirectory,
+            size: size,
+            modificationDate: modificationDate,
+            creationDate: creationDate,
+            contentAccessDate: contentAccessDate,
+            addedToDirectoryDate: addedToDirectoryDate,
+            kind: kind,
+            relativePath: relativePath,
+            pixelWidth: width,
+            pixelHeight: height,
+            tagNames: tagNames,
+            ownerAccountName: ownerAccountName,
+            posixPermissions: posixPermissions,
+            isSymbolicLink: isSymbolicLink,
+            symlinkTarget: symlinkTarget,
+            isArchiveEntry: isArchiveEntry,
+            listingContext: listingContext,
+            folderSizePending: folderSizePending
+        )
+    }
+
+    static func loadMore(context: PartialListingContext, loadedCount: Int, totalCount: Int) -> FileItem {
+        let parentURL: URL
+        switch context {
+        case .rootFolder(let url), .nestedFolder(let url):
+            parentURL = url
+        case .archiveRoot(let url):
+            parentURL = url
+        case .archiveFolder(let archive, _):
+            parentURL = archive
+        }
+
+        let remaining = max(0, totalCount - loadedCount)
+        let name = remaining > 0 ? "Load more… (\(remaining) remaining)" : "Load more…"
+        return FileItem(
+            url: parentURL,
+            name: name,
+            isDirectory: false,
+            size: nil,
+            modificationDate: nil,
+            creationDate: nil,
+            kind: "More",
+            relativePath: "",
+            isArchiveEntry: false,
+            listingContext: context
+        )
     }
 
     var formattedSize: String {
-        guard let size else { return "--" }
+        if folderSizePending { return "…" }
+        guard let size else { return isDirectory && !isArchiveEntry ? "…" : "--" }
         return Self.byteFormatter.string(fromByteCount: size)
     }
 
@@ -79,7 +183,8 @@ struct FileItem: Identifiable, Hashable {
 
     /// Folders and archives that can be expanded in the list.
     var isContainer: Bool {
-        isDirectory || isBrowsableArchive
+        guard !isLoadMoreRow else { return false }
+        return isDirectory || isBrowsableArchive
     }
 
     private var previewFileExtension: String {
@@ -89,11 +194,14 @@ struct FileItem: Identifiable, Hashable {
     }
 
     var supportsThumbnail: Bool {
-        guard !isDirectory else { return false }
+        if isDirectory { return true }
         guard let type = UTType(filenameExtension: previewFileExtension) else { return false }
         return type.conforms(to: .image)
             || type.conforms(to: .pdf)
+            || type.conforms(to: .movie)
+            || type.conforms(to: .audiovisualContent) && type.conforms(to: .mpeg4Movie)
             || type.identifier == "public.svg-image"
+            || ["mp4", "mov", "m4v", "avi", "mkv"].contains(previewFileExtension.lowercased())
     }
 
     func value(for column: PreviewColumn) -> String {
@@ -107,7 +215,49 @@ struct FileItem: Identifiable, Hashable {
         case .size: return formattedSize
         case .kind: return kind
         case .dimensions: return formattedDimensions
+        case .tags: return formattedTags
+        case .owner: return formattedOwner
+        case .permissions: return formattedPermissions
+        case .symlink: return formattedSymlinkTarget
         }
+    }
+
+    var formattedTags: String {
+        guard !isArchiveEntry else { return "--" }
+        guard let tagNames, !tagNames.isEmpty else { return "--" }
+        return tagNames.joined(separator: ", ")
+    }
+
+    var formattedOwner: String {
+        guard !isArchiveEntry else { return "--" }
+        guard let ownerAccountName, !ownerAccountName.isEmpty else { return "--" }
+        return ownerAccountName
+    }
+
+    var formattedPermissions: String {
+        guard !isArchiveEntry else { return "--" }
+        guard let posixPermissions else { return "--" }
+        return Self.formatPOSIXPermissions(posixPermissions)
+    }
+
+    var formattedSymlinkTarget: String {
+        guard !isArchiveEntry else { return "--" }
+        guard isSymbolicLink else { return "--" }
+        guard let symlinkTarget, !symlinkTarget.isEmpty else { return "--" }
+        return symlinkTarget
+    }
+
+    static func formatPOSIXPermissions(_ mode: Int) -> String {
+        let permissions = mode & 0o777
+        func triplet(_ shift: Int) -> String {
+            let value = (permissions >> shift) & 7
+            var text = ""
+            text += (value & 4) != 0 ? "r" : "-"
+            text += (value & 2) != 0 ? "w" : "-"
+            text += (value & 1) != 0 ? "x" : "-"
+            return text
+        }
+        return triplet(6) + triplet(3) + triplet(0)
     }
 
     private func formatted(date: Date?) -> String {
@@ -122,8 +272,28 @@ struct FileItem: Identifiable, Hashable {
         return formatter
     }()
 
-    static func from(url: URL, resourceValues: URLResourceValues, relativePath: String = "") -> FileItem {
-        FileItem(
+    static func from(
+        url: URL,
+        resourceValues: URLResourceValues,
+        relativePath: String = "",
+        ownerAccountName: String? = nil,
+        posixPermissions: Int? = nil,
+        probeImageDimensions: Bool = PreviewSettings.isColumnVisible(.dimensions)
+    ) -> FileItem {
+        var symlinkTarget: String?
+        if resourceValues.isSymbolicLink == true {
+            symlinkTarget = try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)
+        }
+
+        var pixelWidth: Int?
+        var pixelHeight: Int?
+        if probeImageDimensions, resourceValues.isDirectory != true {
+            let dimensions = FolderContentLoader.imagePixelDimensions(for: url)
+            pixelWidth = dimensions?.width
+            pixelHeight = dimensions?.height
+        }
+
+        return FileItem(
             url: url,
             name: url.lastPathComponent,
             isDirectory: resourceValues.isDirectory ?? false,
@@ -133,13 +303,21 @@ struct FileItem: Identifiable, Hashable {
             contentAccessDate: resourceValues.contentAccessDate,
             addedToDirectoryDate: resourceValues.addedToDirectoryDate,
             kind: FileKindLabel.label(isDirectory: resourceValues.isDirectory ?? false, fileName: url.lastPathComponent),
-            relativePath: relativePath.isEmpty ? url.lastPathComponent : relativePath
+            relativePath: relativePath.isEmpty ? url.lastPathComponent : relativePath,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            tagNames: resourceValues.tagNames,
+            ownerAccountName: ownerAccountName,
+            posixPermissions: posixPermissions,
+            isSymbolicLink: resourceValues.isSymbolicLink ?? false,
+            symlinkTarget: symlinkTarget
         )
     }
 }
 
 enum PreviewSortColumn: String {
     case name, dateModified, dateCreated, dateLastOpened, dateAdded, size, kind, dimensions
+    case tags, owner, permissions, symlink
 
     init?(previewColumn: PreviewColumn) {
         switch previewColumn {
@@ -151,6 +329,10 @@ enum PreviewSortColumn: String {
         case .size: self = .size
         case .kind: self = .kind
         case .dimensions: self = .dimensions
+        case .tags: self = .tags
+        case .owner: self = .owner
+        case .permissions: self = .permissions
+        case .symlink: self = .symlink
         case .preview: return nil
         }
     }
@@ -183,6 +365,14 @@ enum PreviewSortColumn: String {
             let right = (rhs.pixelWidth ?? 0) * (rhs.pixelHeight ?? 0)
             if left == right { return .orderedSame }
             return left < right ? .orderedAscending : .orderedDescending
+        case .tags:
+            return lhs.formattedTags.localizedStandardCompare(rhs.formattedTags)
+        case .owner:
+            return lhs.formattedOwner.localizedStandardCompare(rhs.formattedOwner)
+        case .permissions:
+            return lhs.formattedPermissions.localizedStandardCompare(rhs.formattedPermissions)
+        case .symlink:
+            return lhs.formattedSymlinkTarget.localizedStandardCompare(rhs.formattedSymlinkTarget)
         }
     }
 }

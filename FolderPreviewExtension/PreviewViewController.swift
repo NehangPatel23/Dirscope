@@ -1,5 +1,6 @@
 import AppKit
 import QuickLookUI
+import UniformTypeIdentifiers
 
 enum AgentDebugLog {
     // #region agent log
@@ -44,17 +45,48 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     private let paneSeparator = NSBox()
     private let footerView = PreviewFooterView()
     private let emptyStateView = EmptyStateView()
+    private let filterField = NSSearchField()
+    private let filterModeControl = NSSegmentedControl(labels: ["Name", "Content"], trackingMode: .selectOne, target: nil, action: nil)
+    private let filterKindPopup = NSPopUpButton()
+    private let filterTagPopup = NSPopUpButton()
+    private let smartViewsPopup = NSPopUpButton()
+    private var smartFilter: PreviewSmartFilter = .all
+    private var tagFilter: String = ""
+    private let duplicateFinder = DuplicateFinder()
+    private var smartViewsDarwinObserver: UnsafeMutableRawPointer?
+    private var isShowingDuplicateResults = false
+    private var duplicateResultsStatus: String?
+    private var folderSizeListingGeneration = 0
     private var tableScrollView: NSScrollView!
+    private var listTopConstraint: NSLayoutConstraint?
+    private var collectionTopConstraint: NSLayoutConstraint?
     private var currentURL: URL?
     private var securityScopedURL: URL?
     private var isArchive = false
     private var rootItems: [FileItem] = []
+    private var selectedItem: FileItem?
+    private var selectedItems: [FileItem] = []
+    private let gitStatusIndex = GitStatusIndex()
+    private let contentSearchRunner = ContentSearchRunner()
+    private var isShowingContentSearchResults = false
+    private var typeAheadBuffer = ""
+    private var typeAheadLastTimestamp: TimeInterval = 0
+    private var typeAheadAnchorRow = 0
     private var settingsDarwinObserver: UnsafeMutableRawPointer?
     private var isApplyingSettingsChange = false
     private var archiveDoubleClickMonitor: Any?
     private var keyMonitor: Any?
     private var lastHandledArrow: (time: TimeInterval, keyCode: UInt16)?
     private var listingGeneration = 0
+    private var dimensionBackfillGeneration = 0
+    private var dmgSourceURL: URL?
+    private var dmgMountPath: String?
+    private var dmgMountObserver: UnsafeMutableRawPointer?
+    private var pendingDMGMountURL: URL?
+    private var filterDebounceWorkItem: DispatchWorkItem?
+    private var folderWatcher: FolderWatcher?
+    private var isWatchReloading = false
+    private var contentSearchStatus: String?
 
     override var nibName: NSNib.Name? { nil }
 
@@ -97,39 +129,216 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         settingsDarwinObserver = SharedPreferencesStore.addDarwinObserver { [weak self] in
             self?.sharedSettingsDidChange()
         }
+
+        dmgMountObserver = ArchiveDMGMountBridge.addResultObserver { [weak self] in
+            self?.handleDMGMountResult()
+        }
+
+        smartViewsDarwinObserver = SmartViewsStore.addDarwinObserver { [weak self] in
+            self?.reloadSmartViewsPopup()
+        }
+        reloadSmartViewsPopup()
     }
 
     func preparePreviewOfFile(at url: URL) async throws {
+        contentSearchRunner.cancel()
+        duplicateFinder.cancel()
+        FolderSizeRollup.shared.cancelAll()
+        folderWatcher?.stop()
+        folderWatcher = nil
+        isWatchReloading = false
+        contentSearchStatus = nil
+        folderSizeListingGeneration += 1
+        isShowingDuplicateResults = false
+        duplicateResultsStatus = nil
+        dimensionBackfillGeneration += 1
         securityScopedURL?.stopAccessingSecurityScopedResource()
         securityScopedURL = nil
         if url.startAccessingSecurityScopedResource() {
             securityScopedURL = url
         }
 
-        let previewURL = url.resolvingSymlinksInPath()
+        let previewURL = PreviewSettings.followSymlinks ? url.resolvingSymlinksInPath() : url
         let archive = ArchiveContentLoader.isArchive(url)
         listingGeneration += 1
         let generation = listingGeneration
 
         let sorted = await Self.loadListing(of: previewURL, archive: archive)
+        await MainActor.run {
+            self.applyLoadedListing(url: previewURL, archive: archive, items: sorted, generation: generation)
+        }
+    }
+
+    @MainActor
+    private func applyLoadedListing(url: URL, archive: Bool, items: [FileItem], generation: Int) {
         guard generation == listingGeneration else { return }
 
-        currentURL = previewURL
+        currentURL = url
         isArchive = archive
         PreviewSettings.reloadFromDisk()
-        rootItems = sorted
+
+        if items.isEmpty, archive {
+            if ArchiveContentLoader.listingNeedsPassword(for: url) {
+                rootItems = []
+                clearNameFilter()
+                tableView.setRootItems([])
+                collectionView.items = []
+                showPreview(nil)
+                emptyStateView.configure(
+                    title: "Password required",
+                    message: "Enter the password to list this archive."
+                )
+                updateVisibleContent(itemsEmpty: true)
+                requestArchivePassword(for: url)
+                return
+            }
+            if ArchiveContentLoader.listingIsUnsupportedDMG(for: url) {
+                if let mountPath = ArchiveDMGMountBridge.mountPath(for: url) {
+                    applyMountedDMGContents(dmgURL: url, mountPath: mountPath)
+                    return
+                }
+                presentUnsupportedDMGState(for: url)
+                return
+            }
+        }
+
+        rootItems = items
+        resetFiltersForNewPreview()
         applySettings(reloadColumns: false)
-        tableView.setRootItems(sorted)
-        collectionView.items = sorted
+        tableView.setRootItems(items)
+        collectionView.items = items
+        selectedItems = []
         showPreview(nil)
+        refreshTagFilterPopup(from: items)
         refreshFooter()
-        updateVisibleContent(itemsEmpty: sorted.isEmpty)
+        let isTrash = Self.isTrashURL(url)
+        emptyStateView.configure(
+            title: isTrash ? "Trash is empty" : "No items here",
+            message: isTrash ? "Items you delete in Finder appear here." : nil
+        )
+        updateVisibleContent(itemsEmpty: items.isEmpty)
         applyPreferredPanelSize()
         syncTableScrollerInsets()
         syncTableDocumentFrame()
         updateArchiveDoubleClickGuard()
         updateArchivePanelControl()
+        RecentPreviewBridge.record(url: url)
+        refreshGitStatus(for: url)
         focusFileList()
+        scheduleDimensionBackfillIfNeeded(items: items, listingGeneration: generation)
+        scheduleFolderSizeRollupIfNeeded(items: items, listingGeneration: generation)
+        startFolderWatcherIfNeeded(for: url, archive: archive)
+    }
+
+    private static func isTrashURL(_ url: URL) -> Bool {
+        let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+        let trash = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".Trash", isDirectory: true)
+            .resolvingSymlinksInPath()
+            .standardizedFileURL.path
+        return path == trash
+    }
+
+    private func startFolderWatcherIfNeeded(for url: URL, archive: Bool) {
+        folderWatcher?.stop()
+        folderWatcher = nil
+        guard !archive, url.hasDirectoryPath else { return }
+        let watcher = FolderWatcher()
+        watcher.start(url: url) { [weak self] in
+            self?.handleFolderWatchEvent()
+        }
+        folderWatcher = watcher
+    }
+
+    private func handleFolderWatchEvent() {
+        guard let currentURL, !isArchive, !isWatchReloading else { return }
+        isWatchReloading = true
+        refreshFooter()
+        listingGeneration += 1
+        let generation = listingGeneration
+        let url = currentURL
+        let selectedIDs = Set(selectedItems.map(\.id))
+        Task {
+            let sorted = await Self.loadListing(of: url, archive: false)
+            await MainActor.run {
+                guard generation == self.listingGeneration else { return }
+                self.isWatchReloading = false
+                self.rootItems = sorted
+                if self.filterModeControl.selectedSegment == 1 {
+                    self.applyActiveFilterQuery()
+                } else {
+                    self.tableView.setRootItems(sorted)
+                    self.collectionView.items = sorted
+                    self.tableView.setNameFilter(self.filterField.stringValue)
+                    self.collectionView.setNameFilter(self.filterField.stringValue)
+                    self.applySmartFilterToViews()
+                }
+                self.refreshTagFilterPopup(from: sorted)
+                if !selectedIDs.isEmpty {
+                    let restored = sorted.filter { selectedIDs.contains($0.id) }
+                    if let first = restored.first {
+                        self.selectedItems = restored
+                        self.tableView.selectFileItem(first)
+                    }
+                }
+                self.refreshFooter()
+                self.scheduleDimensionBackfillIfNeeded(items: sorted, listingGeneration: generation)
+                self.scheduleFolderSizeRollupIfNeeded(items: sorted, listingGeneration: generation)
+            }
+        }
+    }
+
+    private func scheduleDimensionBackfillIfNeeded(items: [FileItem], listingGeneration: Int) {
+        guard PreviewSettings.isColumnVisible(.dimensions) else { return }
+        guard items.contains(where: { !$0.isDirectory && $0.pixelWidth == nil }) else { return }
+
+        dimensionBackfillGeneration += 1
+        let backfillGeneration = dimensionBackfillGeneration
+
+        Task.detached(priority: .utility) {
+            let updated = await UtilityWorkLimiter.shared.perform {
+                FolderContentLoader.itemsWithImageDimensions(items)
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                guard backfillGeneration == self.dimensionBackfillGeneration,
+                      listingGeneration == self.listingGeneration else { return }
+                guard self.filterModeControl.selectedSegment == 0,
+                      !self.isShowingContentSearchResults else { return }
+
+                self.rootItems = updated
+                self.tableView.replaceRootItems(updated)
+                self.collectionView.replaceRootListing(updated)
+            }
+        }
+    }
+
+    private func refreshGitStatus(for url: URL) {
+        gitStatusIndex.refresh(previewRoot: url, isArchivePreview: isArchive) { [weak self] in
+            guard let self else { return }
+            self.tableView.reloadGitBadges()
+            self.collectionView.reloadGitBadges()
+        }
+    }
+
+    private func requestArchivePassword(for url: URL) {
+        ArchivePasswordPrompt.requestPassword(for: url, in: view) { [weak self] password in
+            guard let self, let password, !password.isEmpty else { return }
+            ArchivePasswordSession.setPassword(password, for: url)
+            ArchiveContentLoader.invalidateListingCache(for: url)
+            self.reloadListing(for: url, archive: true)
+        }
+    }
+
+    private func reloadListing(for url: URL, archive: Bool) {
+        listingGeneration += 1
+        let generation = listingGeneration
+        Task {
+            let sorted = await Self.loadListing(of: url, archive: archive)
+            await MainActor.run {
+                self.applyLoadedListing(url: url, archive: archive, items: sorted, generation: generation)
+            }
+        }
     }
 
     private static func loadListing(of url: URL, archive: Bool) async -> [FileItem] {
@@ -239,17 +448,22 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         }
     }
 
-    /// Up and down move through the file list. Quick Look otherwise keeps those keys.
+    /// Vertical list movement, j/k, expand/collapse, and icon left/right.
     private func handleNavigationKey(_ event: NSEvent) -> Bool {
-        let delta: Int
-        switch event.keyCode {
-        case 126: delta = -1
-        case 125: delta = 1
-        default: return false
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+        if flags.contains(.command), event.charactersIgnoringModifiers == "f" {
+            view.window?.makeFirstResponder(filterField)
+            return true
         }
 
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags.contains(.command) || flags.contains(.option) || flags.contains(.control) {
+            return false
+        }
+        let shiftHeld = flags.contains(.shift)
+        if view.window?.firstResponder === filterField
+            || view.window?.firstResponder is NSText
+            || (view.window?.firstResponder as? NSTextView)?.isEditable == true {
             return false
         }
         if let textView = view.window?.firstResponder as? NSTextView, textView.isEditable {
@@ -263,19 +477,167 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             || view.window?.firstResponder is NSPopUpButton {
             return false
         }
-        if lastHandledArrow?.time == event.timestamp, lastHandledArrow?.keyCode == event.keyCode {
+
+        let keyCode = event.keyCode
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        if !shiftHeld, handleTypeAhead(characters: event.charactersIgnoringModifiers, timestamp: event.timestamp) {
             return true
         }
-        lastHandledArrow = (event.timestamp, event.keyCode)
 
-        if tableScrollView.isHidden {
+        if lastHandledArrow?.time == event.timestamp, lastHandledArrow?.keyCode == keyCode {
+            return true
+        }
+
+        let inIcons = tableScrollView.isHidden
+
+        if chars == "[" || chars == "]" {
+            if stepImageGallery(forward: chars == "]") {
+                lastHandledArrow = (event.timestamp, keyCode)
+                return true
+            }
+            return false
+        }
+
+        // j / k
+        if chars == "j" || chars == "k" {
+            lastHandledArrow = (event.timestamp, keyCode)
+            let delta = chars == "j" ? 1 : -1
+            if inIcons {
+                collectionView.moveSelection(vertically: delta)
+                view.window?.makeFirstResponder(collectionView.keyboardView)
+            } else {
+                tableView.moveSelection(vertically: delta, extending: shiftHeld)
+                view.window?.makeFirstResponder(tableView)
+            }
+            return true
+        }
+
+        // Space or → expand; ← collapse (list) / pop drill (icons)
+        if keyCode == 49 || keyCode == 124 || keyCode == 123 {
+            lastHandledArrow = (event.timestamp, keyCode)
+            if inIcons {
+                if keyCode == 123 {
+                    _ = collectionView.popDrill()
+                    return true
+                }
+                if keyCode == 124 || keyCode == 49 {
+                    if let item = collectionView.selectedItem, item.isContainer {
+                        collectionView.openSelectedItem()
+                        return true
+                    }
+                    if keyCode == 124 {
+                        collectionView.moveSelection(horizontally: 1)
+                        return true
+                    }
+                }
+                return false
+            }
+
+            let row = tableView.selectedRow
+            guard row >= 0, let item = tableView.selectedItem, item.isContainer else {
+                if keyCode == 123 || keyCode == 124 {
+                    // left/right without container: ignore
+                    return keyCode == 123 || keyCode == 124
+                }
+                return false
+            }
+            let expanded = tableView.isExpanded(atRow: row)
+            if keyCode == 123 {
+                if expanded { tableView.toggleExpansion(atRow: row) }
+                return true
+            }
+            if keyCode == 124 {
+                if !expanded { tableView.toggleExpansion(atRow: row) }
+                return true
+            }
+            // Space toggles
+            tableView.toggleExpansion(atRow: row)
+            return true
+        }
+
+        // Icon mode left/right as cell steps when not expanding
+        if inIcons, keyCode == 123 || keyCode == 124 {
+            lastHandledArrow = (event.timestamp, keyCode)
+            collectionView.moveSelection(horizontally: keyCode == 124 ? 1 : -1)
+            view.window?.makeFirstResponder(collectionView.keyboardView)
+            return true
+        }
+
+        let delta: Int
+        switch keyCode {
+        case 126: delta = -1
+        case 125: delta = 1
+        default: return false
+        }
+
+        lastHandledArrow = (event.timestamp, keyCode)
+
+        if inIcons {
             collectionView.moveSelection(vertically: delta)
             view.window?.makeFirstResponder(collectionView.keyboardView)
         } else {
-            tableView.moveSelection(vertically: delta)
+            tableView.moveSelection(vertically: delta, extending: shiftHeld)
             view.window?.makeFirstResponder(tableView)
         }
         return true
+    }
+
+    private func handleTypeAhead(characters: String?, timestamp: TimeInterval) -> Bool {
+        guard let characters, characters.count == 1 else { return false }
+        let scalar = characters.unicodeScalars.first!
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._- "))
+        guard allowed.contains(scalar) else { return false }
+
+        if timestamp - typeAheadLastTimestamp > 0.8 {
+            typeAheadBuffer = ""
+            typeAheadAnchorRow = currentListRow()
+        }
+        typeAheadLastTimestamp = timestamp
+        typeAheadBuffer += characters.lowercased()
+        return jumpToTypeAheadMatch()
+    }
+
+    private func currentListRow() -> Int {
+        if tableScrollView.isHidden {
+            return collectionView.typeAheadSelectedIndex ?? 0
+        }
+        let row = tableView.selectedRow
+        return row >= 0 ? row : 0
+    }
+
+    private func jumpToTypeAheadMatch() -> Bool {
+        let prefix = typeAheadBuffer
+        guard !prefix.isEmpty else { return false }
+
+        if tableScrollView.isHidden {
+            let names = collectionView.displayedItemNames
+            guard !names.isEmpty else { return false }
+            let start = (typeAheadAnchorRow + 1) % names.count
+            for offset in 0..<names.count {
+                let index = (start + offset) % names.count
+                if names[index].lowercased().hasPrefix(prefix) {
+                    collectionView.selectItem(at: index)
+                    typeAheadAnchorRow = index
+                    return true
+                }
+            }
+            return false
+        }
+
+        let rows = tableView.displayedRowNames
+        guard !rows.isEmpty else { return false }
+        let start = (typeAheadAnchorRow + 1) % rows.count
+        for offset in 0..<rows.count {
+            let index = (start + offset) % rows.count
+            if rows[index].lowercased().hasPrefix(prefix) {
+                tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+                tableView.scrollRowToVisible(index)
+                typeAheadAnchorRow = index
+                return true
+            }
+        }
+        return false
     }
 
     private func focusFileList() {
@@ -319,6 +681,54 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         footerView.translatesAutoresizingMaskIntoConstraints = false
         emptyStateView.translatesAutoresizingMaskIntoConstraints = false
 
+        filterField.translatesAutoresizingMaskIntoConstraints = false
+        filterField.placeholderString = "Filter"
+        filterField.sendsSearchStringImmediately = true
+        filterField.sendsWholeSearchString = false
+        filterField.target = self
+        filterField.action = #selector(filterFieldChanged)
+        filterField.font = .systemFont(ofSize: 12)
+
+        filterModeControl.translatesAutoresizingMaskIntoConstraints = false
+        filterModeControl.segmentCount = 2
+        filterModeControl.setLabel("Name", forSegment: 0)
+        filterModeControl.setLabel("Content", forSegment: 1)
+        filterModeControl.selectedSegment = 0
+        filterModeControl.controlSize = .small
+        filterModeControl.target = self
+        filterModeControl.action = #selector(filterModeChanged)
+
+        filterKindPopup.translatesAutoresizingMaskIntoConstraints = false
+        filterKindPopup.controlSize = .small
+        filterKindPopup.font = .systemFont(ofSize: 11)
+        filterKindPopup.target = self
+        filterKindPopup.action = #selector(filterKindChanged)
+        filterKindPopup.toolTip = "Filter by kind"
+        for filter in PreviewSmartFilter.allCases {
+            filterKindPopup.addItem(withTitle: filter.title)
+            filterKindPopup.lastItem?.representedObject = filter.rawValue
+        }
+        filterKindPopup.selectItem(at: 0)
+
+        filterTagPopup.translatesAutoresizingMaskIntoConstraints = false
+        filterTagPopup.controlSize = .small
+        filterTagPopup.font = .systemFont(ofSize: 11)
+        filterTagPopup.target = self
+        filterTagPopup.action = #selector(filterTagChanged)
+        filterTagPopup.toolTip = "Filter by Finder tag"
+        rebuildTagFilterPopup(tags: [])
+
+        smartViewsPopup.translatesAutoresizingMaskIntoConstraints = false
+        smartViewsPopup.controlSize = .small
+        smartViewsPopup.font = .systemFont(ofSize: 11)
+        smartViewsPopup.target = self
+        smartViewsPopup.action = #selector(smartViewSelected)
+        smartViewsPopup.toolTip = "Apply a saved view"
+        smartViewsPopup.addItem(withTitle: "Views")
+        smartViewsPopup.lastItem?.representedObject = nil
+
+        configureFilterBarAccessibility()
+
         footerView.onViewModeChanged = { [weak self] mode in
             self?.switchViewMode(mode)
         }
@@ -328,6 +738,9 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         }
         footerView.onOpenRequested = { [weak self] in
             self?.openSelectedArchiveEntry()
+        }
+        footerView.onCancelInFlightWork = { [weak self] in
+            self?.cancelInFlightWork()
         }
         footerView.onMoveSelection = { [weak self] delta in
             guard let self else { return }
@@ -345,6 +758,12 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             )
             // #endregion
         }
+        footerView.onActionsMenuRequested = { [weak self] in
+            self?.makeSelectionActionsMenu()
+        }
+        footerView.onPathSegmentActivated = { [weak self] index in
+            self?.handlePathSegmentActivated(index: index)
+        }
 
         tableView.onSortColumn = { [weak self] column in
             self?.handleSort(column)
@@ -354,14 +773,64 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             self?.syncTableScrollerInsets()
             self?.syncTableDocumentFrame()
         }
-        tableView.onItemSelected = { [weak self] item in
-            self?.showPreview(item)
+        tableView.onItemsSelected = { [weak self] items in
+            guard let self else { return }
+            self.selectedItems = items
+            if items.isEmpty {
+                self.showPreview(nil)
+            } else {
+                self.updatePreviewForCurrentSelection()
+            }
+        }
+        tableView.gitStatusProvider = { [weak self] item in
+            self?.gitStatusIndex.status(for: item)
+        }
+        tableView.onRootItemsUpdated = { [weak self] items in
+            self?.rootItems = items
+            self?.collectionView.items = items
+            self?.refreshFooter()
+        }
+        tableView.onArchivePasswordNeeded = { [weak self] url in
+            self?.requestArchivePassword(for: url)
+        }
+        tableView.contextMenuTarget = self
+        tableView.contextExtractAction = #selector(actionExtract)
+        tableView.contextCopySHA256Action = #selector(actionCopySHA256)
+        tableView.contextCompressZipAction = #selector(actionCompressZip)
+        tableView.setListingGenerationProvider { [weak self] in self?.listingGeneration ?? 0 }
+        tableView.onFolderExpanded = { [weak self] item in
+            self?.scheduleFolderSizeRollup(for: item)
         }
 
-        collectionView.onItemSelected = { [weak self] item in
-            self?.showPreview(item)
+        previewPane.onArchivePasswordNeeded = { [weak self] url in
+            self?.requestArchivePassword(for: url)
         }
 
+        collectionView.onItemsSelected = { [weak self] items in
+            guard let self else { return }
+            self.selectedItems = items
+            if items.isEmpty {
+                self.showPreview(nil)
+            } else {
+                self.updatePreviewForCurrentSelection()
+            }
+        }
+        collectionView.gitStatusProvider = { [weak self] item in
+            self?.gitStatusIndex.status(for: item)
+        }
+        collectionView.onDrillStackChanged = { [weak self] in
+            self?.refreshFooter()
+        }
+        collectionView.contextMenuTarget = self
+        collectionView.contextExtractAction = #selector(actionExtract)
+        collectionView.contextCopySHA256Action = #selector(actionCopySHA256)
+        collectionView.contextCompressZipAction = #selector(actionCompressZip)
+
+        view.addSubview(filterModeControl)
+        view.addSubview(filterKindPopup)
+        view.addSubview(filterTagPopup)
+        view.addSubview(smartViewsPopup)
+        view.addSubview(filterField)
         view.addSubview(tableScrollView)
         view.addSubview(collectionView)
         view.addSubview(paneSeparator)
@@ -369,13 +838,39 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         view.addSubview(footerView)
         view.addSubview(emptyStateView)
 
+        let listTop = tableScrollView.topAnchor.constraint(equalTo: filterField.bottomAnchor, constant: 4)
+        let collectionTop = collectionView.topAnchor.constraint(equalTo: filterField.bottomAnchor, constant: 4)
+        listTopConstraint = listTop
+        collectionTopConstraint = collectionTop
+
         NSLayoutConstraint.activate([
-            tableScrollView.topAnchor.constraint(equalTo: view.topAnchor),
+            filterModeControl.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
+            filterModeControl.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            filterModeControl.widthAnchor.constraint(equalToConstant: 118),
+
+            filterKindPopup.centerYAnchor.constraint(equalTo: filterField.centerYAnchor),
+            filterKindPopup.leadingAnchor.constraint(equalTo: filterModeControl.trailingAnchor, constant: 4),
+            filterKindPopup.widthAnchor.constraint(equalToConstant: 92),
+
+            filterTagPopup.centerYAnchor.constraint(equalTo: filterField.centerYAnchor),
+            filterTagPopup.leadingAnchor.constraint(equalTo: filterKindPopup.trailingAnchor, constant: 4),
+            filterTagPopup.widthAnchor.constraint(equalToConstant: 88),
+
+            smartViewsPopup.centerYAnchor.constraint(equalTo: filterField.centerYAnchor),
+            smartViewsPopup.leadingAnchor.constraint(equalTo: filterTagPopup.trailingAnchor, constant: 4),
+            smartViewsPopup.widthAnchor.constraint(equalToConstant: 84),
+
+            filterField.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
+            filterField.leadingAnchor.constraint(equalTo: smartViewsPopup.trailingAnchor, constant: 4),
+            filterField.trailingAnchor.constraint(equalTo: paneSeparator.leadingAnchor, constant: -8),
+            filterField.heightAnchor.constraint(equalToConstant: 24),
+
+            listTop,
             tableScrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             tableScrollView.trailingAnchor.constraint(equalTo: paneSeparator.leadingAnchor),
             tableScrollView.bottomAnchor.constraint(equalTo: footerView.topAnchor),
 
-            collectionView.topAnchor.constraint(equalTo: view.topAnchor),
+            collectionTop,
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: paneSeparator.leadingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: footerView.topAnchor),
@@ -433,6 +928,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
 
     private func reloadFromCurrentSettings() {
         guard let currentURL else { return }
+        syncSmartFilterFromSettings()
         listingGeneration += 1
         let generation = listingGeneration
         let archive = isArchive
@@ -440,19 +936,43 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
 
         Task {
             let sorted = await Self.loadListing(of: url, archive: archive)
-            guard generation == self.listingGeneration else { return }
-            self.rootItems = sorted
-            self.applySettings(reloadColumns: true)
-            self.tableView.setRootItems(sorted)
-            self.collectionView.items = sorted
-            self.tableView.applySort()
-            self.tableView.updateSortIndicators()
-            self.switchViewMode(PreviewSettings.viewMode)
-            self.refreshFooter()
-            self.updateVisibleContent(itemsEmpty: sorted.isEmpty)
-            self.syncTableScrollerInsets()
-            self.syncTableDocumentFrame()
+            await MainActor.run {
+                guard generation == self.listingGeneration else { return }
+                self.rootItems = sorted
+                self.applySettings(reloadColumns: true)
+                if self.filterModeControl.selectedSegment == 1 {
+                    self.applyActiveFilterQuery()
+                } else {
+                    self.isShowingContentSearchResults = false
+                    self.tableView.setRootItems(sorted)
+                    self.collectionView.items = sorted
+                    self.tableView.setNameFilter(self.filterField.stringValue)
+                    self.collectionView.setNameFilter(self.filterField.stringValue)
+                    self.applySmartFilterToViews()
+                }
+                self.refreshTagFilterPopup(from: sorted)
+                self.tableView.applySort()
+                self.tableView.updateSortIndicators()
+                self.switchViewMode(PreviewSettings.viewMode)
+                self.refreshFooter()
+                self.updateVisibleContent(itemsEmpty: sorted.isEmpty)
+                self.syncTableScrollerInsets()
+                self.syncTableDocumentFrame()
+                if self.filterModeControl.selectedSegment == 0, !self.isShowingContentSearchResults {
+                    self.scheduleDimensionBackfillIfNeeded(items: sorted, listingGeneration: generation)
+                }
+            }
         }
+    }
+
+    private func syncSmartFilterFromSettings() {
+        let raw = PreviewSettings.smartFilterRaw
+        smartFilter = PreviewSmartFilter(rawValue: raw) ?? .all
+        if let index = PreviewSmartFilter.allCases.firstIndex(of: smartFilter) {
+            filterKindPopup.selectItem(at: index)
+        }
+        tagFilter = PreviewSettings.activeTagFilter
+        applySmartFilterToViews()
     }
 
     private func syncTableScrollerInsets() {
@@ -500,9 +1020,61 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     }
 
     private func showPreview(_ item: FileItem?) {
+        selectedItem = item
         previewPane.show(item: item)
         let canOpen = isArchive && item != nil && item?.isContainer == false
         footerView.setOpenEnabled(canOpen)
+        refreshFooter()
+    }
+
+    private func updatePreviewForCurrentSelection() {
+        let items = selectedItems
+        selectedItem = items.last
+        let canOpen = isArchive && items.last != nil && items.last?.isContainer == false
+        footerView.setOpenEnabled(canOpen)
+
+        if items.count == 2,
+           items.allSatisfy({ !$0.isDirectory && !$0.isLoadMoreRow }),
+           items.allSatisfy({ textPreviewable($0) }) {
+            previewPane.showDiff(between: items[0], and: items[1])
+        } else {
+            previewPane.show(item: items.last)
+        }
+        refreshFooter()
+    }
+
+    private func textPreviewable(_ item: FileItem) -> Bool {
+        if item.isArchiveEntry {
+            return InlineFilePreviewLoader.isTextPreviewable(fileName: item.name)
+        }
+        return InlineFilePreviewLoader.isTextPreviewable(item.url)
+    }
+
+    private func visibleImageFileItems() -> [FileItem] {
+        let visible = tableScrollView.isHidden ? collectionView.items : tableView.visibleItemsForSummary()
+        return visible.filter { item in
+            guard !item.isDirectory, !item.isLoadMoreRow else { return false }
+            let ext = URL(fileURLWithPath: item.name).pathExtension
+            guard let type = UTType(filenameExtension: ext) else { return false }
+            return type.conforms(to: .image) && type.identifier != "public.svg-image"
+        }
+    }
+
+    @discardableResult
+    private func stepImageGallery(forward: Bool) -> Bool {
+        guard previewPane.isImagePreviewActive, let current = selectedItem else { return false }
+        let images = visibleImageFileItems()
+        guard let index = images.firstIndex(where: { $0.id == current.id }) else { return false }
+        let nextIndex = forward ? index + 1 : index - 1
+        guard images.indices.contains(nextIndex) else { return false }
+        let next = images[nextIndex]
+        if tableScrollView.isHidden {
+            collectionView.selectFileItem(next)
+        } else {
+            tableView.selectFileItem(next)
+        }
+        showPreview(next)
+        return true
     }
 
     private func refreshFooter() {
@@ -510,18 +1082,665 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         let visible = tableView.visibleItemsForSummary()
         let summaryItems = visible.isEmpty ? rootItems : visible
         let count = summaryItems.count
-        let sizeText = FileItemSummary.formattedTotalSize(of: summaryItems)
-        let status = count == 0
+        let sizeText: String
+        if let selected = selectedItem, !selected.isDirectory, let bytes = selected.size {
+            sizeText = FileItem.byteCountString(bytes)
+        } else {
+            sizeText = FileItemSummary.formattedTotalSize(of: summaryItems)
+        }
+        var status = count == 0
             ? "Nothing here"
             : "\(count) item\(count == 1 ? "" : "s") · \(sizeText)"
+        if Self.isTrashURL(currentURL) {
+            status = "Trash · " + status
+        }
+        if selectedItems.count > 1 {
+            status += " · \(selectedItems.count) selected"
+        }
+        if let contentSearchStatus, contentSearchRunner.isRunning {
+            status += " · \(contentSearchStatus)"
+        }
+        if let duplicateResultsStatus, isShowingDuplicateResults || duplicateFinder.isRunning {
+            status += " · \(duplicateResultsStatus)"
+        }
+        if isWatchReloading {
+            status += " · Refreshing…"
+        }
 
+        let drillTitles = tableScrollView.isHidden ? collectionView.drillTitles : []
+        let pathComponents = PathComponent.build(for: currentURL, isArchive: isArchive, iconDrillTitles: drillTitles)
+        let filesystemSegmentCount = pathComponents.count - drillTitles.count
         footerView.configure(
-            pathComponents: PathComponent.build(for: currentURL, isArchive: isArchive),
+            pathComponents: pathComponents,
+            previewRootURL: currentURL,
+            filesystemSegmentCount: filesystemSegmentCount,
+            iconMode: tableScrollView.isHidden,
             statusText: status,
             viewMode: PreviewSettings.viewMode,
             showPathBar: PreviewSettings.showPathBar,
             iconZoom: PreviewSettings.iconZoom
         )
+        let cancelVisible = contentSearchRunner.isRunning
+            || duplicateFinder.isRunning
+            || FolderSizeRollup.shared.isRunning
+            || isWatchReloading
+        footerView.setCancelVisible(cancelVisible)
+    }
+
+    private func cancelInFlightWork() {
+        contentSearchRunner.cancel()
+        duplicateFinder.cancel()
+        FolderSizeRollup.shared.cancelAll()
+        contentSearchStatus = nil
+        if duplicateFinder.isRunning == false, duplicateResultsStatus?.contains("Scanning") == true {
+            duplicateResultsStatus = nil
+        }
+        isWatchReloading = false
+        if filterModeControl.selectedSegment == 1 {
+            restoreNameListing()
+        }
+        refreshFooter()
+    }
+
+    private func handlePathSegmentActivated(index: Int) {
+        guard let currentURL else { return }
+        let drillTitles = tableScrollView.isHidden ? collectionView.drillTitles : []
+        let pathComponents = PathComponent.build(for: currentURL, isArchive: isArchive, iconDrillTitles: drillTitles)
+        guard pathComponents.indices.contains(index) else { return }
+        let component = pathComponents[index]
+        guard !component.name.isEmpty else { return }
+        let filesystemSegmentCount = pathComponents.count - drillTitles.count
+
+        if tableScrollView.isHidden {
+            if index >= filesystemSegmentCount {
+                collectionView.popDrill(toDepth: index - filesystemSegmentCount)
+            } else if let url = component.url, url.standardizedFileURL == currentURL.standardizedFileURL {
+                collectionView.popToRoot()
+            }
+        } else if let url = component.url {
+            if url.standardizedFileURL == currentURL.standardizedFileURL {
+                tableView.navigateToPreviewRoot()
+            } else {
+                tableView.navigateToFolder(url, previewRoot: currentURL)
+            }
+        }
+        refreshFooter()
+    }
+
+    private func configureFilterBarAccessibility() {
+        filterField.setAccessibilityLabel("Filter")
+        filterField.setAccessibilityHelp("Filter by file name or search inside file contents")
+        filterModeControl.setAccessibilityLabel("Filter mode")
+        filterModeControl.setAccessibilityHelp("Choose name filter or content search")
+        filterKindPopup.setAccessibilityLabel("Filter by kind")
+        filterKindPopup.setAccessibilityRole(.popUpButton)
+        filterKindPopup.setAccessibilityHelp("Limit results to images, code, documents, media, or large files")
+    }
+
+    private func resetSelectionForFilterChange() {
+        selectedItems = []
+        selectedItem = nil
+        tableView.selectRowIndexes(IndexSet(), byExtendingSelection: false)
+        collectionView.clearSelection()
+        showPreview(nil)
+    }
+
+    @objc private func filterFieldChanged() {
+        filterDebounceWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.applyActiveFilterQuery()
+        }
+        filterDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
+
+    @objc private func filterModeChanged() {
+        resetSelectionForFilterChange()
+        contentSearchRunner.cancel()
+        contentSearchStatus = nil
+        if filterModeControl.selectedSegment == 0 {
+            restoreNameListing()
+            applyActiveFilterQuery()
+        } else {
+            isShowingContentSearchResults = false
+            applyActiveFilterQuery()
+        }
+    }
+
+    @objc private func filterKindChanged() {
+        let raw = filterKindPopup.selectedItem?.representedObject as? String ?? PreviewSmartFilter.all.rawValue
+        smartFilter = PreviewSmartFilter(rawValue: raw) ?? .all
+        PreviewSettings.smartFilterRaw = smartFilter.rawValue
+        resetSelectionForFilterChange()
+        applySmartFilterToViews()
+        if filterModeControl.selectedSegment == 1 {
+            applyActiveFilterQuery()
+        } else {
+            refreshFooter()
+            syncTableDocumentFrame()
+        }
+    }
+
+    @objc private func filterTagChanged() {
+        let raw = filterTagPopup.selectedItem?.representedObject as? String ?? ""
+        tagFilter = raw
+        PreviewSettings.activeTagFilter = raw
+        resetSelectionForFilterChange()
+        applySmartFilterToViews()
+        if filterModeControl.selectedSegment == 1 {
+            applyActiveFilterQuery()
+        } else {
+            refreshFooter()
+            syncTableDocumentFrame()
+        }
+    }
+
+    private func applySmartFilterToViews() {
+        tableView.setSmartFilter(smartFilter)
+        collectionView.setSmartFilter(smartFilter)
+        tableView.setTagFilter(tagFilter)
+        collectionView.setTagFilter(tagFilter)
+    }
+
+    private func applyActiveFilterQuery() {
+        let query = filterField.stringValue
+        if filterModeControl.selectedSegment == 1 {
+            runContentSearch(query: query)
+            return
+        }
+        isShowingContentSearchResults = false
+        contentSearchRunner.cancel()
+        contentSearchStatus = nil
+        tableView.setNameFilter(query)
+        collectionView.setNameFilter(query)
+        applySmartFilterToViews()
+        refreshFooter()
+        syncTableDocumentFrame()
+    }
+
+    private func runContentSearch(query: String) {
+        contentSearchRunner.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let root = currentURL, !trimmed.isEmpty else {
+            tableView.setRootItems([])
+            collectionView.items = []
+            isShowingContentSearchResults = filterModeControl.selectedSegment == 1
+            contentSearchStatus = nil
+            refreshFooter()
+            return
+        }
+
+        isShowingContentSearchResults = true
+        contentSearchStatus = "Searching…"
+        refreshFooter()
+        contentSearchRunner.search(root: root, query: trimmed, isArchivePreview: isArchive) { [weak self] items in
+            guard let self, self.filterModeControl.selectedSegment == 1 else { return }
+            let filtered = items.filter {
+                self.smartFilter.matches($0) && TagFilter.matches($0, filter: self.tagFilter)
+            }
+            self.contentSearchStatus = nil
+            self.tableView.setRootItems(filtered)
+            self.collectionView.items = filtered
+            self.refreshFooter()
+            self.syncTableDocumentFrame()
+        }
+    }
+
+    private func restoreNameListing() {
+        isShowingContentSearchResults = false
+        contentSearchRunner.cancel()
+        contentSearchStatus = nil
+        tableView.setRootItems(rootItems)
+        collectionView.items = rootItems
+        tableView.setNameFilter(filterField.stringValue)
+        collectionView.setNameFilter(filterField.stringValue)
+        applySmartFilterToViews()
+        refreshFooter()
+        syncTableDocumentFrame()
+    }
+
+    /// Clears name/content filter only — keeps kind/tag unless resetting for a new preview.
+    private func clearNameFilter() {
+        filterField.stringValue = ""
+        filterModeControl.selectedSegment = 0
+        isShowingContentSearchResults = false
+        contentSearchRunner.cancel()
+        contentSearchStatus = nil
+        tableView.setNameFilter("")
+        collectionView.setNameFilter("")
+        applySmartFilterToViews()
+    }
+
+    private func resetFiltersForNewPreview() {
+        filterField.stringValue = ""
+        filterModeControl.selectedSegment = 0
+        isShowingContentSearchResults = false
+        contentSearchRunner.cancel()
+        contentSearchStatus = nil
+        tableView.setNameFilter("")
+        collectionView.setNameFilter("")
+        syncSmartFilterFromSettings()
+    }
+
+    private func rebuildTagFilterPopup(tags: [String]) {
+        let previous = tagFilter
+        filterTagPopup.removeAllItems()
+        filterTagPopup.addItem(withTitle: "Tags")
+        filterTagPopup.lastItem?.representedObject = ""
+        filterTagPopup.addItem(withTitle: "Any tagged")
+        filterTagPopup.lastItem?.representedObject = TagFilter.anyTagged
+        for tag in tags.sorted { $0.localizedStandardCompare($1) == .orderedAscending } {
+            filterTagPopup.addItem(withTitle: tag)
+            filterTagPopup.lastItem?.representedObject = tag
+        }
+        if previous == TagFilter.anyTagged {
+            filterTagPopup.selectItem(at: 1)
+        } else if let index = filterTagPopup.itemArray.firstIndex(where: {
+            ($0.representedObject as? String) == previous
+        }) {
+            filterTagPopup.selectItem(at: index)
+        } else {
+            filterTagPopup.selectItem(at: 0)
+            tagFilter = ""
+        }
+    }
+
+    private func refreshTagFilterPopup(from items: [FileItem]) {
+        var tags = Set<String>()
+        for item in items {
+            for tag in item.tagNames ?? [] where !tag.isEmpty {
+                tags.insert(tag)
+            }
+        }
+        rebuildTagFilterPopup(tags: Array(tags))
+    }
+
+    private func makeSelectionActionsMenu() -> NSMenu? {
+        let menu = NSMenu()
+
+        if !isArchive, currentURL != nil {
+            let findDup = NSMenuItem(title: "Find Duplicates", action: #selector(actionFindDuplicates), keyEquivalent: "")
+            findDup.target = self
+            menu.addItem(findDup)
+            if isShowingDuplicateResults {
+                let showAll = NSMenuItem(title: "Show All Items", action: #selector(actionClearDuplicateResults), keyEquivalent: "")
+                showAll.target = self
+                menu.addItem(showAll)
+            }
+            menu.addItem(.separator())
+        }
+
+        let items = selectedItems.isEmpty
+            ? [tableView.selectedItem, collectionView.selectedItem].compactMap { $0 }
+            : selectedItems
+
+        if let built = items.isEmpty ? nil : FileItemActions.makeContextMenu(
+            for: items,
+            target: self,
+            copySelector: #selector(actionCopyPath),
+            revealSelector: #selector(actionReveal),
+            openSelector: #selector(actionOpen),
+            openWithSelector: #selector(actionOpenWith),
+            extractSelector: #selector(actionExtract),
+            openInTerminalSelector: #selector(actionOpenInTerminal),
+            openInEditorSelector: #selector(actionOpenInEditor)
+        ) {
+            for item in built.items {
+                built.removeItem(item)
+                menu.addItem(item)
+            }
+            menu.addItem(.separator())
+            let sha = NSMenuItem(title: "Copy SHA-256", action: #selector(actionCopySHA256), keyEquivalent: "")
+            sha.target = self
+            sha.isEnabled = items.contains { !$0.isDirectory && !$0.isLoadMoreRow }
+            menu.addItem(sha)
+            let zip = NSMenuItem(title: "Compress to Zip…", action: #selector(actionCompressZip), keyEquivalent: "")
+            zip.target = self
+            menu.addItem(zip)
+        }
+
+        if menu.items.isEmpty { return nil }
+
+        menu.addItem(.separator())
+        let export = NSMenuItem(title: "Copy Listing as CSV", action: #selector(actionExportCSV), keyEquivalent: "")
+        export.target = self
+        menu.addItem(export)
+        let exportJSON = NSMenuItem(title: "Copy Listing as JSON", action: #selector(actionExportJSON), keyEquivalent: "")
+        exportJSON.target = self
+        menu.addItem(exportJSON)
+        let printListing = NSMenuItem(title: "Print Listing…", action: #selector(actionPrintListing), keyEquivalent: "")
+        printListing.target = self
+        menu.addItem(printListing)
+        let exportPDF = NSMenuItem(title: "Export Listing PDF…", action: #selector(actionExportListingPDF), keyEquivalent: "")
+        exportPDF.target = self
+        menu.addItem(exportPDF)
+
+        if let primary = items.first(where: { $0.isArchiveEntry && !$0.isDirectory && !$0.isLoadMoreRow }) {
+            menu.addItem(.separator())
+            let bookmarked = ArchiveBookmarksStore.contains(
+                archivePath: primary.url.path,
+                entryPath: primary.relativePath
+            )
+            let bookmarkTitle = bookmarked ? "Remove Bookmark" : "Bookmark Entry"
+            let bookmark = NSMenuItem(
+                title: bookmarkTitle,
+                action: #selector(actionToggleArchiveBookmark),
+                keyEquivalent: ""
+            )
+            bookmark.target = self
+            menu.addItem(bookmark)
+        }
+
+        return menu
+    }
+
+    private func reloadSmartViewsPopup() {
+        let selected = smartViewsPopup.indexOfSelectedItem
+        while smartViewsPopup.numberOfItems > 1 {
+            smartViewsPopup.removeItem(at: 1)
+        }
+        smartViewsPopup.addItem(withTitle: "Save Current View…")
+        smartViewsPopup.lastItem?.representedObject = "__save__"
+        smartViewsPopup.menu?.addItem(.separator())
+        for preset in SmartViewsStore.loadPresets() {
+            smartViewsPopup.addItem(withTitle: preset.name)
+            smartViewsPopup.lastItem?.representedObject = preset.name
+        }
+        if selected >= 0, selected < smartViewsPopup.numberOfItems {
+            smartViewsPopup.selectItem(at: selected)
+        } else {
+            smartViewsPopup.selectItem(at: 0)
+        }
+    }
+
+    @objc private func smartViewSelected() {
+        guard smartViewsPopup.indexOfSelectedItem > 0,
+              let name = smartViewsPopup.selectedItem?.representedObject as? String else {
+            smartViewsPopup.selectItem(at: 0)
+            return
+        }
+        if name == "__save__" {
+            smartViewsPopup.selectItem(at: 0)
+            presentSaveCurrentView()
+            return
+        }
+        guard let preset = SmartViewsStore.loadPresets().first(where: { $0.name == name }) else {
+            smartViewsPopup.selectItem(at: 0)
+            return
+        }
+        applySmartView(preset)
+    }
+
+    private func presentSaveCurrentView() {
+        let alert = NSAlert()
+        alert.messageText = "Save Current View"
+        alert.informativeText = "Name this kind filter, column, and sort preset."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        field.placeholderString = "View name"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let preset = SmartViewsStore.snapshotFromLive(
+            name: name,
+            smartFilterRaw: smartFilter.rawValue
+        )
+        if SmartViewsStore.addPreset(preset) {
+            PreviewSettings.smartFilterRaw = smartFilter.rawValue
+            reloadSmartViewsPopup()
+        }
+    }
+
+    private func applySmartView(_ preset: SmartViewPreset) {
+        SmartViewsStore.applyPreset(preset)
+        smartFilter = PreviewSmartFilter(rawValue: preset.smartFilter) ?? .all
+        PreviewSettings.smartFilterRaw = smartFilter.rawValue
+        if let index = PreviewSmartFilter.allCases.firstIndex(of: smartFilter) {
+            filterKindPopup.selectItem(at: index)
+        }
+        applySettings(reloadColumns: true)
+        tableView.applySort()
+        tableView.updateSortIndicators()
+        collectionView.items = FolderContentLoader.sorted(rootItems)
+        switchViewMode(PreviewSettings.viewMode)
+        applySmartFilterToViews()
+        refreshFooter()
+        syncTableDocumentFrame()
+    }
+
+    private func scheduleFolderSizeRollupIfNeeded(items: [FileItem], listingGeneration: Int) {
+        guard !isArchive, PreviewSettings.isColumnVisible(.size) else { return }
+        let directories = items.filter { $0.isDirectory && !$0.isArchiveEntry && !$0.isLoadMoreRow }
+        guard !directories.isEmpty else { return }
+        tableView.markFolderSizePending(for: directories)
+        folderSizeListingGeneration = listingGeneration
+        for item in directories {
+            scheduleFolderSizeRollup(for: item, listingGeneration: listingGeneration)
+        }
+    }
+
+    private func scheduleFolderSizeRollup(for item: FileItem, listingGeneration: Int? = nil) {
+        let generation = listingGeneration ?? folderSizeListingGeneration
+        guard !isArchive, PreviewSettings.isColumnVisible(.size), item.isDirectory, !item.isArchiveEntry else { return }
+        FolderSizeRollup.shared.schedule(
+            directoryURL: item.url,
+            itemID: item.id,
+            listingGeneration: generation,
+            captureGeneration: { [weak self] in self?.listingGeneration ?? 0 }
+        ) { [weak self] size in
+            guard let self, generation == self.listingGeneration else { return }
+            self.tableView.updateItemSize(id: item.id, size: size)
+            self.collectionView.updateItemSize(id: item.id, size: size)
+            self.refreshFooter()
+        }
+    }
+
+    @objc private func actionFindDuplicates() {
+        guard !isArchive, let root = currentURL else {
+            NSSound.beep()
+            return
+        }
+        duplicateFinder.cancel()
+        duplicateResultsStatus = "Scanning duplicates…"
+        refreshFooter()
+        duplicateFinder.findDuplicates(in: root) { [weak self] result in
+            guard let self else { return }
+            self.isShowingDuplicateResults = !result.duplicateItems.isEmpty
+            let ids = Set(result.duplicateItems.map(\.id))
+            self.duplicateResultsStatus = self.describeDuplicateScan(result)
+            self.tableView.setRootItems(result.duplicateItems)
+            self.collectionView.items = result.duplicateItems
+            self.tableView.setDuplicateItemFilter(self.isShowingDuplicateResults ? ids : nil)
+            self.collectionView.setDuplicateItemFilter(self.isShowingDuplicateResults ? ids : nil)
+            self.refreshFooter()
+            self.syncTableDocumentFrame()
+        }
+    }
+
+  private func describeDuplicateScan(_ result: DuplicateFinder.ScanResult) -> String {
+        let groups = result.duplicateItems.count
+        if groups == 0 { return "No duplicates found" }
+        var text = "\(groups) duplicate file\(groups == 1 ? "" : "s")"
+        if result.timedOut { text += " · timed out" }
+        if result.hitFileCap { text += " · file cap" }
+        text += " · scanned \(result.scannedFileCount)"
+        return text
+    }
+
+    @objc private func actionClearDuplicateResults() {
+        guard isShowingDuplicateResults else { return }
+        isShowingDuplicateResults = false
+        duplicateResultsStatus = nil
+        tableView.clearDuplicateItemFilter()
+        collectionView.setDuplicateItemFilter(nil)
+        tableView.setRootItems(rootItems)
+        collectionView.items = rootItems
+        applyActiveFilterQuery()
+    }
+
+    @objc private func actionCopySHA256() {
+        let items = selectedItems.isEmpty
+            ? [selectedItem, tableView.selectedItem, collectionView.selectedItem].compactMap { $0 }
+            : selectedItems
+        FileItemActions.copySHA256(for: items)
+    }
+
+    @objc private func actionCompressZip() {
+        let items = selectedItems.isEmpty
+            ? [selectedItem, tableView.selectedItem, collectionView.selectedItem].compactMap { $0 }
+            : selectedItems
+        FileItemActions.compressToZip(items: items)
+    }
+
+    @objc private func actionCopyPath() {
+        let items = selectedItems.isEmpty
+            ? [selectedItem, tableView.selectedItem, collectionView.selectedItem].compactMap { $0 }
+            : selectedItems
+        FileItemActions.copyPaths(for: items)
+    }
+
+    @objc private func actionReveal() {
+        let items = selectedItems.isEmpty
+            ? [selectedItem, tableView.selectedItem, collectionView.selectedItem].compactMap { $0 }
+            : selectedItems
+        _ = FileItemActions.revealOnDisk(items: items)
+    }
+
+    @objc private func actionExtract() {
+        let items = selectedItems.isEmpty
+            ? [selectedItem, tableView.selectedItem, collectionView.selectedItem].compactMap { $0 }
+            : selectedItems
+        FileItemActions.extractToFolder(items: items)
+    }
+
+    @objc private func actionOpen() {
+        let items = selectedItems.isEmpty
+            ? [selectedItem, tableView.selectedItem, collectionView.selectedItem].compactMap { $0 }
+            : selectedItems
+        if isArchive, items.count == 1 {
+            openSelectedArchiveEntry()
+            return
+        }
+        _ = FileItemActions.open(items: items)
+    }
+
+    @objc private func actionOpenWith(_ sender: Any?) {
+        if let menuItem = sender as? NSMenuItem,
+           let bundleID = menuItem.representedObject as? String,
+           let item = selectedItem ?? tableView.selectedItem ?? collectionView.selectedItem {
+            FileItemActions.openWith(bundleID: bundleID, item: item)
+            return
+        }
+        guard let item = selectedItem ?? tableView.selectedItem ?? collectionView.selectedItem else { return }
+        FileItemActions.openWith(item, from: view)
+    }
+
+    @objc private func actionOpenInTerminal() {
+        guard let item = selectedItem ?? tableView.selectedItem ?? collectionView.selectedItem else { return }
+        FileItemActions.openInTerminal(item)
+    }
+
+    @objc private func actionOpenInEditor() {
+        guard let item = selectedItem ?? tableView.selectedItem ?? collectionView.selectedItem else { return }
+        FileItemActions.openInEditor(item)
+    }
+
+    @objc private func actionExportCSV() {
+        copyListing(asJSON: false)
+    }
+
+    @objc private func actionExportJSON() {
+        copyListing(asJSON: true)
+    }
+
+    @objc private func actionPrintListing() {
+        let items = tableScrollView.isHidden
+            ? collectionView.items
+            : tableView.visibleItemsForSummary()
+        let columns = PreviewSettings.visibleColumnIDs.compactMap(PreviewColumn.init(rawValue:))
+        let text = ListingPrintExport.listingPlainText(items: items, columns: columns)
+        let title = currentURL?.lastPathComponent ?? "Listing"
+        _ = ListingPrintExport.runPrintOperation(text: text, title: title)
+    }
+
+    @objc private func actionExportListingPDF() {
+        let items = tableScrollView.isHidden
+            ? collectionView.items
+            : tableView.visibleItemsForSummary()
+        let columns = PreviewSettings.visibleColumnIDs.compactMap(PreviewColumn.init(rawValue:))
+        let text = ListingPrintExport.listingPlainText(items: items, columns: columns)
+        let title = currentURL?.lastPathComponent ?? "Listing"
+        _ = ListingPrintExport.exportPDF(text: text, title: title)
+    }
+
+    @objc private func actionToggleArchiveBookmark() {
+        guard let item = selectedItems.first(where: { $0.isArchiveEntry })
+                ?? selectedItem
+                ?? tableView.selectedItem
+                ?? collectionView.selectedItem,
+              item.isArchiveEntry else {
+            NSSound.beep()
+            return
+        }
+        if ArchiveBookmarksStore.contains(archivePath: item.url.path, entryPath: item.relativePath) {
+            ArchiveBookmarksStore.remove(id: "\(item.url.path)!\(item.relativePath)")
+        } else {
+            _ = ArchiveBookmarksStore.add(
+                archivePath: item.url.path,
+                entryPath: item.relativePath,
+                label: item.name
+            )
+        }
+    }
+
+    @objc private func actionAlwaysOpenWith(_ sender: Any?) {
+        guard let menuItem = sender as? NSMenuItem,
+              let info = menuItem.representedObject as? NSDictionary,
+              let bundleID = info["bundleID"] as? String,
+              let ext = info["extension"] as? String else { return }
+        PreviewSettings.setAlwaysOpenWith(bundleID: bundleID, forExtension: ext)
+        PreviewSettings.recordOpenWithRecent(bundleID: bundleID)
+    }
+
+    @objc private func actionClearAlwaysOpenWith(_ sender: Any?) {
+        guard let menuItem = sender as? NSMenuItem,
+              let ext = menuItem.representedObject as? String else { return }
+        PreviewSettings.setAlwaysOpenWith(bundleID: nil, forExtension: ext)
+    }
+
+    private func copyListing(asJSON: Bool) {
+        let items = tableScrollView.isHidden
+            ? collectionView.items
+            : tableView.visibleItemsForSummary()
+        let columns = PreviewSettings.visibleColumnIDs.compactMap(PreviewColumn.init(rawValue:))
+        if asJSON {
+            let rows: [[String: String]] = items.map { item in
+                var dict: [String: String] = [:]
+                for column in columns {
+                    dict[column.title] = item.value(for: column)
+                }
+                return dict
+            }
+            if let data = try? JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted, .sortedKeys]),
+               let text = String(data: data, encoding: .utf8) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        } else {
+            var lines: [String] = [columns.map(\.title).joined(separator: ",")]
+            for item in items {
+                let values = columns.map { column -> String in
+                    let raw = item.value(for: column).replacingOccurrences(of: "\"", with: "\"\"")
+                    return "\"\(raw)\""
+                }
+                lines.append(values.joined(separator: ","))
+            }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        }
     }
 
     private func switchViewMode(_ mode: PreviewViewMode) {
@@ -623,11 +1842,102 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         }
     }
 
+    private func presentUnsupportedDMGState(for url: URL) {
+        pendingDMGMountURL = url
+        rootItems = []
+        clearNameFilter()
+        tableView.setRootItems([])
+        collectionView.items = []
+        showPreview(nil)
+        emptyStateView.configure(
+            title: "Disk image",
+            message: "This .dmg can't be listed directly. Mount it with Dirscope to browse its contents.",
+            actionTitle: "Mount with Dirscope…"
+        ) { [weak self] in
+            self?.beginDMGMount(for: url)
+        }
+        updateVisibleContent(itemsEmpty: true)
+        refreshFooter()
+    }
+
+    private func beginDMGMount(for url: URL) {
+        pendingDMGMountURL = url
+        emptyStateView.configure(
+            title: "Mounting disk image",
+            message: "Waiting for the background helper to attach this .dmg…"
+        )
+        ArchiveDMGMountBridge.requestMount(dmgURL: url)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.handleDMGMountResult()
+        }
+    }
+
+    private func handleDMGMountResult() {
+        guard let dmgURL = pendingDMGMountURL ?? currentURL else { return }
+        guard ArchiveContentLoader.listingIsUnsupportedDMG(for: dmgURL) || dmgSourceURL != nil else { return }
+
+        if let mountPath = ArchiveDMGMountBridge.mountPath(for: dmgURL) {
+            applyMountedDMGContents(dmgURL: dmgURL, mountPath: mountPath)
+            return
+        }
+
+        if let result = ArchiveDMGMountBridge.mountResult(for: dmgURL), result.status == "failed" {
+            emptyStateView.configure(
+                title: "Mount failed",
+                message: result.error ?? "Could not mount this disk image.",
+                actionTitle: "Try again"
+            ) { [weak self] in
+                self?.beginDMGMount(for: dmgURL)
+            }
+            updateVisibleContent(itemsEmpty: true)
+        }
+    }
+
+    private func applyMountedDMGContents(dmgURL: URL, mountPath: String) {
+        let mountURL = URL(fileURLWithPath: mountPath, isDirectory: true)
+        dmgSourceURL = dmgURL
+        dmgMountPath = mountPath
+        pendingDMGMountURL = nil
+
+        let items = FolderContentLoader.loadContents(of: mountURL)
+        currentURL = mountURL
+        isArchive = false
+        rootItems = items
+        clearNameFilter()
+        applySettings(reloadColumns: false)
+        tableView.setRootItems(items)
+        collectionView.items = items
+        selectedItems = []
+        showPreview(nil)
+        refreshFooter()
+        emptyStateView.configure(title: "No items here", message: nil)
+        updateVisibleContent(itemsEmpty: items.isEmpty)
+        applyPreferredPanelSize()
+        syncTableScrollerInsets()
+        syncTableDocumentFrame()
+        focusFileList()
+        refreshGitStatus(for: mountURL)
+    }
+
     deinit {
         removeKeyMonitor()
         removeArchiveDoubleClickGuard()
+        contentSearchRunner.cancel()
+        duplicateFinder.cancel()
+        FolderSizeRollup.shared.cancelAll()
+        folderWatcher?.stop()
+        folderWatcher = nil
         if let settingsDarwinObserver {
             SharedPreferencesStore.removeDarwinObserver(settingsDarwinObserver)
+        }
+        if let smartViewsDarwinObserver {
+            SmartViewsStore.removeDarwinObserver(smartViewsDarwinObserver)
+        }
+        if let dmgMountObserver {
+            ArchiveDMGMountBridge.removeResultObserver(dmgMountObserver)
+        }
+        if let mountPath = dmgMountPath {
+            ArchiveDMGMountBridge.requestDetach(mountPath: mountPath)
         }
         NotificationCenter.default.removeObserver(self)
         securityScopedURL?.stopAccessingSecurityScopedResource()
@@ -665,6 +1975,11 @@ private final class PreviewRootView: NSView {
 private final class EmptyStateView: NSView {
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "No items here")
+    private let messageLabel = NSTextField(labelWithString: "")
+    private let actionButton = NSButton(title: "", target: nil, action: nil)
+    private var messageBottomWithoutButton: NSLayoutConstraint?
+    private var messageBottomWithButton: NSLayoutConstraint?
+    private var actionHandler: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -675,9 +1990,28 @@ private final class EmptyStateView: NSView {
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
         titleLabel.textColor = .secondaryLabelColor
+        titleLabel.alignment = .center
+
+        messageLabel.translatesAutoresizingMaskIntoConstraints = false
+        messageLabel.font = .systemFont(ofSize: 12)
+        messageLabel.textColor = .tertiaryLabelColor
+        messageLabel.alignment = .center
+        messageLabel.lineBreakMode = .byWordWrapping
+        messageLabel.maximumNumberOfLines = 0
+
+        actionButton.translatesAutoresizingMaskIntoConstraints = false
+        actionButton.bezelStyle = .rounded
+        actionButton.isHidden = true
+        actionButton.target = self
+        actionButton.action = #selector(handleAction)
 
         addSubview(iconView)
         addSubview(titleLabel)
+        addSubview(messageLabel)
+        addSubview(actionButton)
+
+        messageBottomWithoutButton = messageLabel.bottomAnchor.constraint(equalTo: bottomAnchor)
+        messageBottomWithButton = actionButton.bottomAnchor.constraint(equalTo: bottomAnchor)
 
         NSLayoutConstraint.activate([
             iconView.topAnchor.constraint(equalTo: topAnchor),
@@ -686,8 +2020,45 @@ private final class EmptyStateView: NSView {
             iconView.heightAnchor.constraint(equalToConstant: 40),
             titleLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 10),
             titleLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
-            titleLabel.bottomAnchor.constraint(equalTo: bottomAnchor)
+            messageLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
+            messageLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            messageLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            actionButton.topAnchor.constraint(equalTo: messageLabel.bottomAnchor, constant: 10),
+            actionButton.centerXAnchor.constraint(equalTo: centerXAnchor)
         ])
+        messageBottomWithoutButton?.isActive = true
+    }
+
+    func configure(
+        title: String,
+        message: String?,
+        actionTitle: String? = nil,
+        onAction: (() -> Void)? = nil
+    ) {
+        titleLabel.stringValue = title
+        if let message, !message.isEmpty {
+            messageLabel.stringValue = message
+            messageLabel.isHidden = false
+        } else {
+            messageLabel.stringValue = ""
+            messageLabel.isHidden = true
+        }
+
+        actionHandler = onAction
+        if let actionTitle, onAction != nil {
+            actionButton.title = actionTitle
+            actionButton.isHidden = false
+            messageBottomWithoutButton?.isActive = false
+            messageBottomWithButton?.isActive = true
+        } else {
+            actionButton.isHidden = true
+            messageBottomWithButton?.isActive = false
+            messageBottomWithoutButton?.isActive = true
+        }
+    }
+
+    @objc private func handleAction() {
+        actionHandler?()
     }
 
     required init?(coder: NSCoder) { fatalError() }

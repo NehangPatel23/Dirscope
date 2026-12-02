@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 enum PreviewViewMode: String, CaseIterable, Identifiable {
@@ -17,6 +18,22 @@ enum PreviewViewMode: String, CaseIterable, Identifiable {
         switch self {
         case .list: return "list.bullet"
         case .icon: return "square.grid.2x2"
+        }
+    }
+}
+
+enum PreviewSyntaxTheme: String, CaseIterable, Identifiable {
+    case auto
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .auto: return "Auto"
+        case .light: return "Light"
+        case .dark: return "Dark"
         }
     }
 }
@@ -83,7 +100,15 @@ enum PreviewSettings {
     private static let preferenceKeys = [
         "viewMode", "textSize", "showThumbnails", "showPathBar",
         "showHiddenFiles", "keepFoldersOnTop", "expandChildFolders", "folderDepth",
-        "iconZoom", "sortColumnID", "sortAscending", "visibleColumnIDs"
+        "iconZoom", "sortColumnID", "sortAscending", "visibleColumnIDs", "syntaxTheme",
+        "terminalBundleID", "editorBundleID", "followSymlinks", "openWithRecentBundleIDs",
+        "smartFilterRaw", "activeTagFilter", "openWithAlwaysByExtension"
+    ]
+
+    static let defaultTerminalBundleID = "com.apple.Terminal"
+
+    private static let knownSmartFilterRaws: Set<String> = [
+        "all", "images", "code", "documents", "media", "large"
     ]
 
     /// Kept for SwiftUI `@AppStorage` compatibility in the host app.
@@ -120,6 +145,11 @@ enum PreviewSettings {
     static var showHiddenFiles: Bool {
         get { store.object(forKey: "showHiddenFiles") as? Bool ?? false }
         set { store.set(newValue, forKey: "showHiddenFiles"); syncAppStorage(key: "showHiddenFiles", value: newValue) }
+    }
+
+    static var followSymlinks: Bool {
+        get { store.object(forKey: "followSymlinks") as? Bool ?? true }
+        set { store.set(newValue, forKey: "followSymlinks"); syncAppStorage(key: "followSymlinks", value: newValue) }
     }
 
     static var keepFoldersOnTop: Bool {
@@ -196,6 +226,145 @@ enum PreviewSettings {
         visibleColumnIDs = columns
     }
 
+    static func applyColumnPreset(_ preset: ColumnPreset) {
+        visibleColumnIDs = preset.columns.map(\.rawValue)
+    }
+
+    static var syntaxTheme: PreviewSyntaxTheme {
+        get {
+            PreviewSyntaxTheme(rawValue: store.object(forKey: "syntaxTheme") as? String ?? "") ?? .auto
+        }
+        set {
+            store.set(newValue.rawValue, forKey: "syntaxTheme")
+            syncAppStorage(key: "syntaxTheme", value: newValue.rawValue)
+        }
+    }
+
+    static var terminalBundleID: String {
+        get {
+            let stored = store.object(forKey: "terminalBundleID") as? String ?? ""
+            return stored.isEmpty ? defaultTerminalBundleID : stored
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = trimmed.isEmpty ? defaultTerminalBundleID : trimmed
+            store.set(value, forKey: "terminalBundleID")
+            syncAppStorage(key: "terminalBundleID", value: value)
+        }
+    }
+
+    static var editorBundleID: String {
+        get {
+            let stored = store.object(forKey: "editorBundleID") as? String ?? ""
+            return stored.isEmpty ? defaultEditorBundleID() : stored
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = trimmed.isEmpty ? defaultEditorBundleID() : trimmed
+            store.set(value, forKey: "editorBundleID")
+            syncAppStorage(key: "editorBundleID", value: value)
+        }
+    }
+
+    static func defaultEditorBundleID() -> String {
+        let candidates = [
+            "com.microsoft.VSCode",
+            "com.microsoft.VSCodeInsiders",
+            "com.apple.dt.Xcode",
+            "com.apple.TextEdit"
+        ]
+        for id in candidates {
+            if NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) != nil {
+                return id
+            }
+        }
+        return "com.apple.TextEdit"
+    }
+
+    static var openWithRecentBundleIDs: [String] {
+        get {
+            let stored = store.object(forKey: "openWithRecentBundleIDs") as? [String] ?? []
+            return Array(stored.prefix(8))
+        }
+        set {
+            let trimmed = Array(newValue.prefix(8))
+            store.set(trimmed, forKey: "openWithRecentBundleIDs")
+            syncAppStorage(key: "openWithRecentBundleIDs", value: trimmed)
+        }
+    }
+
+    static func recordOpenWithRecent(bundleID: String) {
+        let trimmed = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var recents = openWithRecentBundleIDs
+        recents.removeAll { $0 == trimmed }
+        recents.insert(trimmed, at: 0)
+        openWithRecentBundleIDs = recents
+    }
+
+    static func applicationDisplayName(forBundleID bundleID: String) -> String {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
+              let bundle = Bundle(url: url) else {
+            return bundleID
+        }
+        return bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+            ?? bundle.object(forInfoDictionaryKey: "CFBundleName") as? String
+            ?? bundleID
+    }
+
+    static var smartFilterRaw: String {
+        get {
+            let stored = store.object(forKey: "smartFilterRaw") as? String ?? ""
+            return knownSmartFilterRaws.contains(stored) ? stored : "all"
+        }
+        set {
+            let value = knownSmartFilterRaws.contains(newValue) ? newValue : "all"
+            store.set(value, forKey: "smartFilterRaw")
+            syncAppStorage(key: "smartFilterRaw", value: value)
+        }
+    }
+
+    /// Empty = no tag filter; `"__any__"` = any tagged; otherwise exact tag name.
+    static var activeTagFilter: String {
+        get { store.object(forKey: "activeTagFilter") as? String ?? "" }
+        set {
+            store.set(newValue, forKey: "activeTagFilter")
+            syncAppStorage(key: "activeTagFilter", value: newValue)
+        }
+    }
+
+    static var openWithAlwaysByExtension: [String: String] {
+        get {
+            store.object(forKey: "openWithAlwaysByExtension") as? [String: String] ?? [:]
+        }
+        set {
+            let trimmed = Dictionary(uniqueKeysWithValues: newValue.prefix(64).map {
+                ($0.key.lowercased(), $0.value)
+            })
+            store.set(trimmed, forKey: "openWithAlwaysByExtension")
+            syncAppStorage(key: "openWithAlwaysByExtension", value: trimmed)
+        }
+    }
+
+    static func alwaysOpenWithBundleID(forExtension ext: String) -> String? {
+        let key = ext.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !key.isEmpty else { return nil }
+        let value = openWithAlwaysByExtension[key]
+        return (value?.isEmpty == false) ? value : nil
+    }
+
+    static func setAlwaysOpenWith(bundleID: String?, forExtension ext: String) {
+        let key = ext.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !key.isEmpty else { return }
+        var map = openWithAlwaysByExtension
+        if let bundleID, !bundleID.isEmpty {
+            map[key] = bundleID
+        } else {
+            map.removeValue(forKey: key)
+        }
+        openWithAlwaysByExtension = map
+    }
+
     /// Applies default values in memory. Migration and disk writes happen only in the host app.
     static func registerDefaults() {
         if !SharedPreferencesStore.isQuickLookExtension {
@@ -208,13 +377,20 @@ enum PreviewSettings {
             "showThumbnails": false,
             "showPathBar": true,
             "showHiddenFiles": false,
+            "followSymlinks": true,
             "keepFoldersOnTop": true,
             "expandChildFolders": false,
             "folderDepth": 1,
             "iconZoom": 1.0,
             "sortColumnID": PreviewColumn.name.rawValue,
             "sortAscending": true,
-            "visibleColumnIDs": PreviewColumn.defaultVisible.map(\.rawValue)
+            "visibleColumnIDs": PreviewColumn.defaultVisible.map(\.rawValue),
+            "syntaxTheme": PreviewSyntaxTheme.auto.rawValue,
+            "terminalBundleID": defaultTerminalBundleID,
+            "editorBundleID": defaultEditorBundleID(),
+            "smartFilterRaw": "all",
+            "activeTagFilter": "",
+            "openWithAlwaysByExtension": [String: String]()
         ])
     }
 

@@ -206,7 +206,7 @@ The host UI uses a System Settings–style sidebar and card layout (brand mark, 
 2. Move **`Dirscope.app`** to **`/Applications`**
 3. **First open** — see [Gatekeeper](#gatekeeper-ad-hoc-builds) below if macOS blocks the app
 4. Open Dirscope once (registers background helper)
-5. **System Settings → General → Login Items & Extensions → Quick Look** → enable **Dirscope**
+5. **System Settings → General → Login Items & Extensions → Quick Look** → enable **Dirscope** (the **Quick Look** section — Login Items “Running in background” alone does not load folder previews)
 6. In Finder: select a folder → **Space** or **⌘Y**
 
 ### Option B — Build from source (recommended for developers)
@@ -217,7 +217,7 @@ cd dirscope
 ./install-app.sh
 ```
 
-`install-app.sh` builds, installs to `/Applications`, reloads Quick Look, and registers the LaunchAgent.
+`install-app.sh` builds, installs to `/Applications`, **re-signs and verifies** the app seal after bundling `7zz`, registers the Quick Look appex, reloads Quick Look, and installs the LaunchAgent via `open -na Dirscope.app` (so Login Items show the app icon, not a raw exec).
 
 ```bash
 ./install-app.sh --no-open --skip-icons   # rebuild without opening app or regenerating icons
@@ -367,7 +367,8 @@ gh release create v1.0.0 dist/Dirscope-1.0.0.zip dist/Dirscope-1.0.0.dmg \
 |---------|-----|
 | macOS won’t open the app | [Gatekeeper](#gatekeeper-ad-hoc-builds): Right-click → Open |
 | “Damaged and can’t be opened” | Invalid signature — use 1.1.2+ release or `./install-app.sh` (Right-click → Open won’t fix this) |
-| Default folder icon in Quick Look | Close panel → `qlmanage -r` → `killall Finder` |
+| Default folder icon / size+count in Quick Look | Enable **Quick Look → Dirscope** (not only Login Items) → close panel → `qlmanage -r` → `killall Finder`. Confirm seal: `codesign --verify --deep --strict /Applications/Dirscope.app` |
+| Two Dirscope entries in Login Items | Old LaunchAgent pointed at `Contents/MacOS/Dirscope` (exec icon). Turn that leftover **off**, keep the app icon entry, reinstall 1.1.2+ / `./install-app.sh` |
 | Extension failed during preview | `./install-app.sh` → `killall Finder` |
 | Blank source / code pane after install | Close Quick Look completely and press Space again so the new extension loads |
 | Arrow keys don’t move the list | Use the footer **up / down** chevrons (Finder keeps arrow keys in Quick Look) |

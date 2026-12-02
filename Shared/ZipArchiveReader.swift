@@ -5,6 +5,12 @@ enum ZipArchiveReader {
     private static let localHeaderSignature: UInt32 = 0x04034b50
     private static let centralDirectorySignature: UInt32 = 0x02014b50
     private static let endOfCentralDirectorySignature: UInt32 = 0x06054b50
+    private static let zip64EndOfCentralDirectoryLocatorSignature: UInt32 = 0x07064b50
+    private static let zip64EndOfCentralDirectorySignature: UInt32 = 0x06064b50
+
+    private static let zip64ExtraFieldID: UInt16 = 0x0001
+    private static let uint32Max: UInt32 = 0xFFFF_FFFF
+    private static let uint16Max: UInt16 = 0xFFFF
 
     struct EntryInfo: Equatable {
         let path: String
@@ -16,17 +22,17 @@ enum ZipArchiveReader {
     struct Entry {
         let path: String
         let compressionMethod: UInt16
-        let compressedSize: UInt32
-        let uncompressedSize: UInt32
+        let compressedSize: UInt64
+        let uncompressedSize: UInt64
         let modificationDate: Date?
-        let localHeaderOffset: UInt32
+        let localHeaderOffset: UInt64
 
         var isDirectory: Bool { path.hasSuffix("/") }
 
         var info: EntryInfo {
             EntryInfo(
                 path: path,
-                uncompressedSize: isDirectory ? 0 : Int64(uncompressedSize),
+                uncompressedSize: isDirectory ? 0 : Int64(bitPattern: uncompressedSize),
                 modificationDate: modificationDate,
                 isDirectory: isDirectory
             )
@@ -41,6 +47,30 @@ enum ZipArchiveReader {
         entries(in: data).map(\.info)
     }
 
+    /// True when any entry uses legacy ZIP encryption.
+    static func containsEncryptedEntries(in data: Data) -> Bool {
+        guard let end = locateEndOfCentralDirectory(in: data) else { return false }
+
+        let totalEntries = Int(end.totalEntries)
+        let centralDirectoryOffset = Int(end.centralDirectoryOffset)
+        guard totalEntries > 0, centralDirectoryOffset < data.count else { return false }
+
+        var offset = centralDirectoryOffset
+        for _ in 0..<totalEntries {
+            guard offset + 46 <= data.count else { break }
+            guard readUInt32(data, offset) == centralDirectorySignature else { break }
+
+            let generalPurposeFlag = readUInt16(data, offset + 8)
+            if generalPurposeFlag & 0x1 != 0 { return true }
+
+            let fileNameLength = Int(readUInt16(data, offset + 28))
+            let extraFieldLength = Int(readUInt16(data, offset + 30))
+            let commentLength = Int(readUInt16(data, offset + 32))
+            offset = offset + 46 + fileNameLength + extraFieldLength + commentLength
+        }
+        return false
+    }
+
     static func extractEntry(path: String, from data: Data) -> Data? {
         guard let entry = matchingEntry(for: path, in: entries(in: data)) else {
             return nil
@@ -48,11 +78,17 @@ enum ZipArchiveReader {
         return extract(entry: entry, from: data)
     }
 
-    private static func entries(in data: Data) -> [Entry] {
-        guard let eocdOffset = locateEndOfCentralDirectory(in: data) else { return [] }
+    private struct EndOfCentralDirectory {
+        let eocdOffset: Int
+        let totalEntries: UInt64
+        let centralDirectoryOffset: UInt64
+    }
 
-        let totalEntries = Int(readUInt16(data, eocdOffset + 10))
-        let centralDirectoryOffset = Int(readUInt32(data, eocdOffset + 16))
+    private static func entries(in data: Data) -> [Entry] {
+        guard let end = locateEndOfCentralDirectory(in: data) else { return [] }
+
+        let totalEntries = Int(end.totalEntries)
+        let centralDirectoryOffset = Int(end.centralDirectoryOffset)
         guard totalEntries > 0, centralDirectoryOffset < data.count else { return [] }
 
         var result: [Entry] = []
@@ -65,16 +101,42 @@ enum ZipArchiveReader {
             let dosTime = readUInt16(data, offset + 12)
             let dosDate = readUInt16(data, offset + 14)
             let compressionMethod = readUInt16(data, offset + 10)
-            let compressedSize = readUInt32(data, offset + 20)
-            let uncompressedSize = readUInt32(data, offset + 24)
+            var compressedSize = UInt64(readUInt32(data, offset + 20))
+            var uncompressedSize = UInt64(readUInt32(data, offset + 24))
             let fileNameLength = Int(readUInt16(data, offset + 28))
             let extraFieldLength = Int(readUInt16(data, offset + 30))
             let commentLength = Int(readUInt16(data, offset + 32))
-            let localHeaderOffset = readUInt32(data, offset + 42)
+            var localHeaderOffset = UInt64(readUInt32(data, offset + 42))
 
             let nameStart = offset + 46
             let nameEnd = nameStart + fileNameLength
             guard nameEnd <= data.count else { break }
+
+            let extraStart = nameEnd
+            let extraEnd = extraStart + extraFieldLength
+            guard extraEnd <= data.count else { break }
+
+            if compressedSize == UInt64(uint32Max)
+                || uncompressedSize == UInt64(uint32Max)
+                || localHeaderOffset == UInt64(uint32Max) {
+                let zip64 = parseZip64ExtraField(
+                    data,
+                    offset: extraStart,
+                    length: extraFieldLength,
+                    needsUncompressed: uncompressedSize == UInt64(uint32Max),
+                    needsCompressed: compressedSize == UInt64(uint32Max),
+                    needsLocalOffset: localHeaderOffset == UInt64(uint32Max)
+                )
+                if compressedSize == UInt64(uint32Max), let value = zip64?.compressedSize {
+                    compressedSize = value
+                }
+                if uncompressedSize == UInt64(uint32Max), let value = zip64?.uncompressedSize {
+                    uncompressedSize = value
+                }
+                if localHeaderOffset == UInt64(uint32Max), let value = zip64?.localHeaderOffset {
+                    localHeaderOffset = value
+                }
+            }
 
             let path = String(data: data[nameStart..<nameEnd], encoding: .utf8) ?? ""
             if !path.isEmpty {
@@ -90,10 +152,66 @@ enum ZipArchiveReader {
                 )
             }
 
-            offset = nameEnd + extraFieldLength + commentLength
+            offset = extraEnd + commentLength
         }
 
         return result
+    }
+
+    private struct Zip64ExtraField {
+        let uncompressedSize: UInt64?
+        let compressedSize: UInt64?
+        let localHeaderOffset: UInt64?
+    }
+
+    private static func parseZip64ExtraField(
+        _ data: Data,
+        offset: Int,
+        length: Int,
+        needsUncompressed: Bool,
+        needsCompressed: Bool,
+        needsLocalOffset: Bool
+    ) -> Zip64ExtraField? {
+        guard length >= 4, offset + length <= data.count else { return nil }
+
+        var cursor = offset
+        let end = offset + length
+
+        while cursor + 4 <= end {
+            let headerID = readUInt16(data, cursor)
+            let fieldLength = Int(readUInt16(data, cursor + 2))
+            cursor += 4
+            guard cursor + fieldLength <= end else { break }
+
+            if headerID == zip64ExtraFieldID {
+                var fieldOffset = cursor
+                var uncompressed: UInt64?
+                var compressed: UInt64?
+                var localOffset: UInt64?
+
+                if needsUncompressed, fieldOffset + 8 <= cursor + fieldLength {
+                    uncompressed = readUInt64(data, fieldOffset)
+                    fieldOffset += 8
+                }
+                if needsCompressed, fieldOffset + 8 <= cursor + fieldLength {
+                    compressed = readUInt64(data, fieldOffset)
+                    fieldOffset += 8
+                }
+                if needsLocalOffset, fieldOffset + 8 <= cursor + fieldLength {
+                    localOffset = readUInt64(data, fieldOffset)
+                }
+
+                return Zip64ExtraField(
+                    uncompressedSize: uncompressed,
+                    compressedSize: compressed,
+                    localHeaderOffset: localOffset
+                )
+            }
+
+            cursor += fieldLength
+        }
+
+        return nil
     }
 
     private static func extract(entry: Entry, from data: Data) -> Data? {
@@ -103,8 +221,30 @@ enum ZipArchiveReader {
 
         let fileNameLength = Int(readUInt16(data, offset + 26))
         let extraFieldLength = Int(readUInt16(data, offset + 28))
-        let dataStart = offset + 30 + fileNameLength + extraFieldLength
-        let dataEnd = dataStart + Int(entry.compressedSize)
+        let extraStart = offset + 30 + fileNameLength
+        let dataStart = extraStart + extraFieldLength
+
+        var compressedSize = entry.compressedSize
+        var uncompressedSize = entry.uncompressedSize
+
+        if compressedSize == UInt64(uint32Max) || uncompressedSize == UInt64(uint32Max) {
+            let zip64 = parseZip64ExtraField(
+                data,
+                offset: extraStart,
+                length: extraFieldLength,
+                needsUncompressed: uncompressedSize == UInt64(uint32Max),
+                needsCompressed: compressedSize == UInt64(uint32Max),
+                needsLocalOffset: false
+            )
+            if compressedSize == UInt64(uint32Max), let value = zip64?.compressedSize {
+                compressedSize = value
+            }
+            if uncompressedSize == UInt64(uint32Max), let value = zip64?.uncompressedSize {
+                uncompressedSize = value
+            }
+        }
+
+        let dataEnd = dataStart + Int(compressedSize)
         guard dataEnd <= data.count else { return nil }
 
         let compressedData = Data(data[dataStart..<dataEnd])
@@ -112,7 +252,8 @@ enum ZipArchiveReader {
         case 0:
             return compressedData
         case 8:
-            return inflateDeflate(compressedData, uncompressedSize: entry.uncompressedSize)
+            let hint = uncompressedSize <= UInt64(UInt32.max) ? UInt32(uncompressedSize) : 0
+            return inflateDeflate(compressedData, uncompressedSizeHint: hint)
         default:
             return nil
         }
@@ -129,7 +270,7 @@ enum ZipArchiveReader {
         }
     }
 
-    private static func inflateDeflate(_ data: Data, uncompressedSize: UInt32) -> Data? {
+    private static func inflateDeflate(_ data: Data, uncompressedSizeHint: UInt32) -> Data? {
         guard !data.isEmpty else { return Data() }
 
         var stream = z_stream()
@@ -142,7 +283,11 @@ enum ZipArchiveReader {
         guard initResult == Z_OK else { return nil }
         defer { inflateEnd(&stream) }
 
-        let initialCapacity = max(Int(uncompressedSize), data.count * 4, 64)
+        let initialCapacity = max(
+            Int(uncompressedSizeHint),
+            data.count * 4,
+            64
+        )
         var output = [UInt8](repeating: 0, count: initialCapacity)
 
         var status: Int32 = Z_OK
@@ -176,7 +321,7 @@ enum ZipArchiveReader {
         }
     }
 
-    private static func locateEndOfCentralDirectory(in data: Data) -> Int? {
+    private static func locateEndOfCentralDirectory(in data: Data) -> EndOfCentralDirectory? {
         let minimumSize = 22
         guard data.count >= minimumSize else { return nil }
 
@@ -185,7 +330,57 @@ enum ZipArchiveReader {
         var offset = data.count - minimumSize
         while offset >= searchStart {
             if readUInt32(data, offset) == endOfCentralDirectorySignature {
-                return offset
+                return parseEndOfCentralDirectory(data, eocdOffset: offset)
+            }
+            offset -= 1
+        }
+        return nil
+    }
+
+    private static func parseEndOfCentralDirectory(_ data: Data, eocdOffset: Int) -> EndOfCentralDirectory? {
+        var totalEntries = UInt64(readUInt16(data, eocdOffset + 10))
+        var centralDirectoryOffset = UInt64(readUInt32(data, eocdOffset + 16))
+
+        let needsZip64 = totalEntries == UInt64(uint16Max)
+            || centralDirectoryOffset == UInt64(uint32Max)
+            || readUInt16(data, eocdOffset + 8) == uint16Max
+            || readUInt32(data, eocdOffset + 12) == uint32Max
+
+        if needsZip64, let zip64 = locateZip64EndOfCentralDirectory(in: data, near: eocdOffset) {
+            totalEntries = zip64.totalEntries
+            centralDirectoryOffset = zip64.centralDirectoryOffset
+        }
+
+        return EndOfCentralDirectory(
+            eocdOffset: eocdOffset,
+            totalEntries: totalEntries,
+            centralDirectoryOffset: centralDirectoryOffset
+        )
+    }
+
+    private struct Zip64EndOfCentralDirectory {
+        let totalEntries: UInt64
+        let centralDirectoryOffset: UInt64
+    }
+
+    private static func locateZip64EndOfCentralDirectory(
+        in data: Data,
+        near eocdOffset: Int
+    ) -> Zip64EndOfCentralDirectory? {
+        let locatorSize = 20
+        let searchStart = max(0, eocdOffset - 128_000)
+        var offset = eocdOffset - locatorSize
+        while offset >= searchStart {
+            if readUInt32(data, offset) == zip64EndOfCentralDirectoryLocatorSignature {
+                let eocd64Offset = Int(readUInt64(data, offset + 8))
+                guard eocd64Offset + 56 <= data.count else { return nil }
+                guard readUInt32(data, eocd64Offset) == zip64EndOfCentralDirectorySignature else {
+                    return nil
+                }
+                return Zip64EndOfCentralDirectory(
+                    totalEntries: readUInt64(data, eocd64Offset + 32),
+                    centralDirectoryOffset: readUInt64(data, eocd64Offset + 48)
+                )
             }
             offset -= 1
         }
@@ -229,5 +424,9 @@ enum ZipArchiveReader {
             | (UInt32(data[offset + 1]) << 8)
             | (UInt32(data[offset + 2]) << 16)
             | (UInt32(data[offset + 3]) << 24)
+    }
+
+    private static func readUInt64(_ data: Data, _ offset: Int) -> UInt64 {
+        UInt64(readUInt32(data, offset)) | (UInt64(readUInt32(data, offset + 4)) << 32)
     }
 }

@@ -49,6 +49,60 @@ enum OfficeDocumentPreview {
         OfficeDocumentKind.detect(fileName: fileName) != nil
     }
 
+    static func isLegacyBinaryOffice(fileName: String) -> Bool {
+        switch URL(fileURLWithPath: fileName).pathExtension.lowercased() {
+        case "doc", "xls", "ppt":
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func spreadsheetHTML(of data: Data, fileName: String) -> String? {
+        guard OfficeDocumentKind.detect(fileName: fileName) == .spreadsheet else { return nil }
+        if data.count > maxPackageBytes { return nil }
+
+        let shared = ZipArchiveReader.extractEntry(path: "xl/sharedStrings.xml", from: data)
+            .map { SharedStringXMLParser.parse($0) } ?? []
+        let sheets = workbookSheets(in: data)
+        guard !sheets.isEmpty else { return nil }
+
+        var body = ""
+        for sheet in sheets.prefix(maxSheets) {
+            guard let xml = ZipArchiveReader.extractEntry(path: sheet.path, from: data) else { continue }
+            let rows = SheetXMLParser.parse(xml, sharedStrings: shared, maxRows: maxRows, maxColumns: maxColumns)
+            let visible = rows.filter { row in row.contains { !$0.isEmpty } }
+            guard !visible.isEmpty else { continue }
+            body += "<h3>\(htmlEscape(sheet.name))</h3>\n"
+            body += htmlTable(visible)
+            if rows.count >= maxRows {
+                body += "<p class=\"note\">Showing the first \(maxRows) rows.</p>\n"
+            }
+        }
+        guard !body.isEmpty else { return nil }
+        let sheetExtra = sheets.count > maxSheets ? " · first \(maxSheets) sheets" : ""
+        let title = htmlEscape(URL(fileURLWithPath: fileName).lastPathComponent)
+        let style = """
+        table { border-collapse: collapse; margin: 0 0 16px; font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace; }
+        th, td { border: 1px solid rgba(127,127,127,0.35); padding: 4px 8px; text-align: left; vertical-align: top; }
+        th { background: rgba(127,127,127,0.12); font-weight: 600; }
+        h3 { font: 13px/1.3 -apple-system, sans-serif; color: #666; margin: 18px 0 8px; }
+        h3:first-child { margin-top: 0; }
+        .note { font: 11px -apple-system, sans-serif; color: #888; }
+        @media (prefers-color-scheme: dark) {
+          h3 { color: #aaa; }
+          .note { color: #777; }
+          th { background: rgba(255,255,255,0.08); }
+        }
+        """
+        return """
+        <!DOCTYPE html>
+        <html><head><meta charset="utf-8"><style>\(style)</style>
+        <title>\(title)</title></head>
+        <body>\(body)<p class="note">\(sheets.count) sheet\(sheets.count == 1 ? "" : "s")\(sheetExtra)</p></body></html>
+        """
+    }
+
     static func preview(of data: Data, fileName: String) -> OfficePreviewDocument? {
         guard let kind = OfficeDocumentKind.detect(fileName: fileName) else { return nil }
         if data.count > maxPackageBytes { return nil }
@@ -334,6 +388,33 @@ enum OfficeDocumentPreview {
         let flattened = value.replacingOccurrences(of: "\n", with: " ")
         if flattened.count <= 28 { return flattened }
         return String(flattened.prefix(27)) + "…"
+    }
+
+    private static func htmlTable(_ rows: [[String]]) -> String {
+        guard let header = rows.first else { return "" }
+        var html = "<table><thead><tr>"
+        for value in header {
+            html += "<th>\(htmlEscape(cellDisplay(value)))</th>"
+        }
+        html += "</tr></thead><tbody>"
+        for row in rows.dropFirst() {
+            html += "<tr>"
+            for column in 0..<header.count {
+                let value = column < row.count ? row[column] : ""
+                html += "<td>\(htmlEscape(cellDisplay(value)))</td>"
+            }
+            html += "</tr>"
+        }
+        html += "</tbody></table>"
+        return html
+    }
+
+    private static func htmlEscape(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
     private static func slideNumber(_ path: String) -> Int {

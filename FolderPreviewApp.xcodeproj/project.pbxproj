@@ -41,6 +41,7 @@
 		B1000000000000000000001B /* ArchiveSandboxAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000029 /* ArchiveSandboxAccess.swift */; };
 		B10000000000000000000012 /* FileIconCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000019 /* FileIconCache.swift */; };
 		B1000000000000000000001C /* FileItemLauncher.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000002A /* FileItemLauncher.swift */; };
+		B1000000000000000000002F /* FileItemActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000002F /* FileItemActions.swift */; };
 		B10000000000000000000013 /* FilePreviewPaneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000020 /* FilePreviewPaneView.swift */; };
 		B10000000000000000000014 /* InlineFilePreviewLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000021 /* InlineFilePreviewLoader.swift */; };
 		B10000000000000000000015 /* RichTextPreviewSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000022 /* RichTextPreviewSupport.swift */; };
@@ -55,6 +56,59 @@
 		B10000000000000000000019 /* SharedPreferencesStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000027 /* SharedPreferencesStore.swift */; };
 		B1000000000000000000001D /* ArchiveEntryOpenBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000002B /* ArchiveEntryOpenBridge.swift */; };
 		A10000000000000000000021 /* ArchiveEntryOpenBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2000000000000000000002B /* ArchiveEntryOpenBridge.swift */; };
+		B10000000000000000000030 /* RecentPreviewBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000030 /* RecentPreviewBridge.swift */; };
+		A10000000000000000000030 /* RecentPreviewBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000030 /* RecentPreviewBridge.swift */; };
+		B10000000000000000000040 /* FavoritesStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000040 /* FavoritesStore.swift */; };
+		A10000000000000000000040 /* FavoritesStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000040 /* FavoritesStore.swift */; };
+		A10000000000000000000036 /* LibraryPageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000036 /* LibraryPageView.swift */; };
+		A10000000000000000000056 /* DiagnosticsExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000056 /* DiagnosticsExporter.swift */; };
+		A10000000000000000000057 /* DirscopeMenuBarExtra.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000057 /* DirscopeMenuBarExtra.swift */; };
+		B10000000000000000000031 /* FormattedPreviewWebKit.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000031 /* FormattedPreviewWebKit.swift */; };
+		B10000000000000000000032 /* PDFKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B20000000000000000000032 /* PDFKit.framework */; };
+		B10000000000000000000033 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B20000000000000000000033 /* WebKit.framework */; };
+		B10000000000000000000034 /* PartialListingStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000034 /* PartialListingStore.swift */; };
+		B10000000000000000000035 /* ArchivePasswordSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000035 /* ArchivePasswordSession.swift */; };
+		B10000000000000000000036 /* ArchivePasswordPrompt.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000036 /* ArchivePasswordPrompt.swift */; };
+		B10000000000000000000050 /* GitStatusIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000050 /* GitStatusIndex.swift */; };
+		B10000000000000000000051 /* ContentSearchIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000051 /* ContentSearchIndex.swift */; };
+		B10000000000000000000052 /* TextDiffEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000052 /* TextDiffEngine.swift */; };
+		B10000000000000000000053 /* BinaryHexPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000053 /* BinaryHexPreview.swift */; };
+		A10000000000000000000054 /* ArchiveDMGMountBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000054 /* ArchiveDMGMountBridge.swift */; };
+		B10000000000000000000054 /* ArchiveDMGMountBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000054 /* ArchiveDMGMountBridge.swift */; };
+		B10000000000000000000055 /* FileItemDragSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000055 /* FileItemDragSupport.swift */; };
+		B10000000000000000000060 /* PreviewSmartFilter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000060 /* PreviewSmartFilter.swift */; };
+		B10000000000000000000061 /* CloudFileAccess.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000061 /* CloudFileAccess.swift */; };
+		B10000000000000000000062 /* ParquetFooterReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000062 /* ParquetFooterReader.swift */; };
+		B10000000000000000000063 /* StructuredDataPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000063 /* StructuredDataPreview.swift */; };
+		B10000000000000000000070 /* UtilityWorkLimiter.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000070 /* UtilityWorkLimiter.swift */; };
+		B10000000000000000000071 /* SmartViewsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000071 /* SmartViewsStore.swift */; };
+		B10000000000000000000072 /* DuplicateFinder.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000072 /* DuplicateFinder.swift */; };
+		B10000000000000000000073 /* FileChecksum.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000073 /* FileChecksum.swift */; };
+		B10000000000000000000074 /* ZipCompressBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000074 /* ZipCompressBridge.swift */; };
+		B10000000000000000000075 /* FolderSizeRollup.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000075 /* FolderSizeRollup.swift */; };
+		B10000000000000000000076 /* EmailMessagePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000076 /* EmailMessagePreview.swift */; };
+		A10000000000000000000080 /* FolderWatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000080 /* FolderWatcher.swift */; };
+		B10000000000000000000080 /* FolderWatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000080 /* FolderWatcher.swift */; };
+		A10000000000000000000081 /* PathClipboardStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000081 /* PathClipboardStore.swift */; };
+		B10000000000000000000081 /* PathClipboardStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000081 /* PathClipboardStore.swift */; };
+		A10000000000000000000082 /* ArchiveBookmarksStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000082 /* ArchiveBookmarksStore.swift */; };
+		B10000000000000000000082 /* ArchiveBookmarksStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000082 /* ArchiveBookmarksStore.swift */; };
+		A10000000000000000000083 /* ListingPrintExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000083 /* ListingPrintExport.swift */; };
+		B10000000000000000000083 /* ListingPrintExport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000083 /* ListingPrintExport.swift */; };
+		A10000000000000000000084 /* MailboxPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000084 /* MailboxPreview.swift */; };
+		B10000000000000000000084 /* MailboxPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000084 /* MailboxPreview.swift */; };
+		A10000000000000000000085 /* MsgMessagePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000085 /* MsgMessagePreview.swift */; };
+		B10000000000000000000085 /* MsgMessagePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000085 /* MsgMessagePreview.swift */; };
+		A10000000000000000000086 /* ChatExportPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000086 /* ChatExportPreview.swift */; };
+		B10000000000000000000086 /* ChatExportPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000086 /* ChatExportPreview.swift */; };
+		A10000000000000000000087 /* SQLitePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000087 /* SQLitePreview.swift */; };
+		B10000000000000000000087 /* SQLitePreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000087 /* SQLitePreview.swift */; };
+		A10000000000000000000088 /* PlistPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000088 /* PlistPreview.swift */; };
+		B10000000000000000000088 /* PlistPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000088 /* PlistPreview.swift */; };
+		A10000000000000000000089 /* EnvSecretsRedactor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000089 /* EnvSecretsRedactor.swift */; };
+		B10000000000000000000089 /* EnvSecretsRedactor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000089 /* EnvSecretsRedactor.swift */; };
+		A10000000000000000000090 /* FolderCompareEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000090 /* FolderCompareEngine.swift */; };
+		B10000000000000000000091 /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = B20000000000000000000091 /* libsqlite3.tbd */; };
 		B10000000000000000000006 /* FolderPreviewExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B30000000000000000000001 /* FolderPreviewExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
@@ -122,11 +176,52 @@
 		B20000000000000000000029 /* ArchiveSandboxAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveSandboxAccess.swift; sourceTree = "<group>"; };
 		B20000000000000000000019 /* FileIconCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileIconCache.swift; sourceTree = "<group>"; };
 		B2000000000000000000002A /* FileItemLauncher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileItemLauncher.swift; sourceTree = "<group>"; };
+		B2000000000000000000002F /* FileItemActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileItemActions.swift; sourceTree = "<group>"; };
 		B2000000000000000000002B /* ArchiveEntryOpenBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveEntryOpenBridge.swift; sourceTree = "<group>"; };
+		B20000000000000000000030 /* RecentPreviewBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentPreviewBridge.swift; sourceTree = "<group>"; };
+		B20000000000000000000040 /* FavoritesStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesStore.swift; sourceTree = "<group>"; };
+		A20000000000000000000036 /* LibraryPageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryPageView.swift; sourceTree = "<group>"; };
+		A20000000000000000000056 /* DiagnosticsExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsExporter.swift; sourceTree = "<group>"; };
+		A20000000000000000000057 /* DirscopeMenuBarExtra.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirscopeMenuBarExtra.swift; sourceTree = "<group>"; };
 		B20000000000000000000020 /* FilePreviewPaneView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilePreviewPaneView.swift; sourceTree = "<group>"; };
 		B20000000000000000000021 /* InlineFilePreviewLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InlineFilePreviewLoader.swift; sourceTree = "<group>"; };
 		B20000000000000000000022 /* RichTextPreviewSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RichTextPreviewSupport.swift; sourceTree = "<group>"; };
 		B2000000000000000000002E /* OfficeDocumentPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfficeDocumentPreview.swift; sourceTree = "<group>"; };
+		B20000000000000000000031 /* FormattedPreviewWebKit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FormattedPreviewWebKit.swift; sourceTree = "<group>"; };
+		B20000000000000000000032 /* PDFKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = PDFKit.framework; path = System/Library/Frameworks/PDFKit.framework; sourceTree = SDKROOT; };
+		B20000000000000000000033 /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
+		B20000000000000000000034 /* PartialListingStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PartialListingStore.swift; sourceTree = "<group>"; };
+		B20000000000000000000035 /* ArchivePasswordSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchivePasswordSession.swift; sourceTree = "<group>"; };
+		B20000000000000000000036 /* ArchivePasswordPrompt.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchivePasswordPrompt.swift; sourceTree = "<group>"; };
+		B20000000000000000000050 /* GitStatusIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitStatusIndex.swift; sourceTree = "<group>"; };
+		B20000000000000000000051 /* ContentSearchIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentSearchIndex.swift; sourceTree = "<group>"; };
+		B20000000000000000000052 /* TextDiffEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextDiffEngine.swift; sourceTree = "<group>"; };
+		B20000000000000000000053 /* BinaryHexPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BinaryHexPreview.swift; sourceTree = "<group>"; };
+		B20000000000000000000054 /* ArchiveDMGMountBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveDMGMountBridge.swift; sourceTree = "<group>"; };
+		B20000000000000000000055 /* FileItemDragSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileItemDragSupport.swift; sourceTree = "<group>"; };
+		B20000000000000000000060 /* PreviewSmartFilter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewSmartFilter.swift; sourceTree = "<group>"; };
+		B20000000000000000000061 /* CloudFileAccess.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudFileAccess.swift; sourceTree = "<group>"; };
+		B20000000000000000000062 /* ParquetFooterReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ParquetFooterReader.swift; sourceTree = "<group>"; };
+		B20000000000000000000063 /* StructuredDataPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StructuredDataPreview.swift; sourceTree = "<group>"; };
+		B20000000000000000000070 /* UtilityWorkLimiter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UtilityWorkLimiter.swift; sourceTree = "<group>"; };
+		B20000000000000000000071 /* SmartViewsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SmartViewsStore.swift; sourceTree = "<group>"; };
+		B20000000000000000000072 /* DuplicateFinder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DuplicateFinder.swift; sourceTree = "<group>"; };
+		B20000000000000000000073 /* FileChecksum.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileChecksum.swift; sourceTree = "<group>"; };
+		B20000000000000000000074 /* ZipCompressBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZipCompressBridge.swift; sourceTree = "<group>"; };
+		B20000000000000000000075 /* FolderSizeRollup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderSizeRollup.swift; sourceTree = "<group>"; };
+		B20000000000000000000076 /* EmailMessagePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmailMessagePreview.swift; sourceTree = "<group>"; };
+		B20000000000000000000080 /* FolderWatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderWatcher.swift; sourceTree = "<group>"; };
+		B20000000000000000000081 /* PathClipboardStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PathClipboardStore.swift; sourceTree = "<group>"; };
+		B20000000000000000000082 /* ArchiveBookmarksStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArchiveBookmarksStore.swift; sourceTree = "<group>"; };
+		B20000000000000000000083 /* ListingPrintExport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ListingPrintExport.swift; sourceTree = "<group>"; };
+		B20000000000000000000084 /* MailboxPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailboxPreview.swift; sourceTree = "<group>"; };
+		B20000000000000000000085 /* MsgMessagePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MsgMessagePreview.swift; sourceTree = "<group>"; };
+		B20000000000000000000086 /* ChatExportPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatExportPreview.swift; sourceTree = "<group>"; };
+		B20000000000000000000087 /* SQLitePreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SQLitePreview.swift; sourceTree = "<group>"; };
+		B20000000000000000000088 /* PlistPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlistPreview.swift; sourceTree = "<group>"; };
+		B20000000000000000000089 /* EnvSecretsRedactor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvSecretsRedactor.swift; sourceTree = "<group>"; };
+		A20000000000000000000090 /* FolderCompareEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderCompareEngine.swift; sourceTree = "<group>"; };
+		B20000000000000000000091 /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
 		B20000000000000000000013 /* FolderContentsCollectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderContentsCollectionView.swift; sourceTree = "<group>"; };
 		B20000000000000000000014 /* PreviewTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewTheme.swift; sourceTree = "<group>"; };
 		B20000000000000000000015 /* QuickLookThumbnailing.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuickLookThumbnailing.framework; path = System/Library/Frameworks/QuickLookThumbnailing.framework; sourceTree = SDKROOT; };
@@ -149,6 +244,10 @@
 			files = (
 				B10000000000000000000005 /* QuickLookUI.framework in Frameworks */,
 				B1000000000000000000000E /* QuickLookThumbnailing.framework in Frameworks */,
+				B10000000000000000000032 /* PDFKit.framework in Frameworks */,
+				B10000000000000000000033 /* WebKit.framework in Frameworks */,
+				B10000000000000000000091 /* libsqlite3.tbd in Frameworks */,
+			
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -181,6 +280,10 @@
 				A20000000000000000000032 /* ExtensionPageView.swift */,
 				A20000000000000000000033 /* SettingsPagesView.swift */,
 				A20000000000000000000034 /* AboutPageView.swift */,
+				A20000000000000000000036 /* LibraryPageView.swift */,
+				A20000000000000000000090 /* FolderCompareEngine.swift */,
+				A20000000000000000000056 /* DiagnosticsExporter.swift */,
+				A20000000000000000000057 /* DirscopeMenuBarExtra.swift */,
 				A50000000000000000000010 /* Settings */,
 				A2000000000000000000000D /* Assets.xcassets */,
 				A20000000000000000000014 /* FolderPreviewApp.entitlements */,
@@ -203,6 +306,9 @@
 			children = (
 				B20000000000000000000005 /* QuickLookUI.framework */,
 				B20000000000000000000015 /* QuickLookThumbnailing.framework */,
+				B20000000000000000000032 /* PDFKit.framework */,
+				B20000000000000000000033 /* WebKit.framework */,
+				B20000000000000000000091 /* libsqlite3.tbd */,
 			);
 			name = Frameworks;
 			sourceTree = "<group>";
@@ -225,16 +331,48 @@
 				B20000000000000000000004 /* FolderContentLoader.swift */,
 				B20000000000000000000018 /* ArchiveContentLoader.swift */,
 				B2000000000000000000002B /* ArchiveEntryOpenBridge.swift */,
+				B20000000000000000000054 /* ArchiveDMGMountBridge.swift */,
+				B20000000000000000000055 /* FileItemDragSupport.swift */,
+				B20000000000000000000030 /* RecentPreviewBridge.swift */,
+				B20000000000000000000040 /* FavoritesStore.swift */,
 				B20000000000000000000028 /* ZipArchiveReader.swift */,
 				B2000000000000000000002C /* TarArchiveReader.swift */,
+				B20000000000000000000034 /* PartialListingStore.swift */,
+				B20000000000000000000035 /* ArchivePasswordSession.swift */,
 				B20000000000000000000029 /* ArchiveSandboxAccess.swift */,
 				B20000000000000000000008 /* PreviewSettings.swift */,
 				B20000000000000000000027 /* SharedPreferencesStore.swift */,
 				B20000000000000000000009 /* PreviewColumn.swift */,
+				B20000000000000000000060 /* PreviewSmartFilter.swift */,
 				B20000000000000000000014 /* PreviewTheme.swift */,
 				B20000000000000000000021 /* InlineFilePreviewLoader.swift */,
 				B20000000000000000000022 /* RichTextPreviewSupport.swift */,
 				B2000000000000000000002E /* OfficeDocumentPreview.swift */,
+				B20000000000000000000031 /* FormattedPreviewWebKit.swift */,
+				B20000000000000000000050 /* GitStatusIndex.swift */,
+				B20000000000000000000051 /* ContentSearchIndex.swift */,
+				B20000000000000000000052 /* TextDiffEngine.swift */,
+				B20000000000000000000053 /* BinaryHexPreview.swift */,
+				B20000000000000000000061 /* CloudFileAccess.swift */,
+				B20000000000000000000062 /* ParquetFooterReader.swift */,
+				B20000000000000000000063 /* StructuredDataPreview.swift */,
+				B20000000000000000000070 /* UtilityWorkLimiter.swift */,
+				B20000000000000000000071 /* SmartViewsStore.swift */,
+				B20000000000000000000072 /* DuplicateFinder.swift */,
+				B20000000000000000000073 /* FileChecksum.swift */,
+				B20000000000000000000074 /* ZipCompressBridge.swift */,
+				B20000000000000000000075 /* FolderSizeRollup.swift */,
+				B20000000000000000000076 /* EmailMessagePreview.swift */,
+				B20000000000000000000080 /* FolderWatcher.swift */,
+				B20000000000000000000081 /* PathClipboardStore.swift */,
+				B20000000000000000000082 /* ArchiveBookmarksStore.swift */,
+				B20000000000000000000083 /* ListingPrintExport.swift */,
+				B20000000000000000000084 /* MailboxPreview.swift */,
+				B20000000000000000000085 /* MsgMessagePreview.swift */,
+				B20000000000000000000086 /* ChatExportPreview.swift */,
+				B20000000000000000000087 /* SQLitePreview.swift */,
+				B20000000000000000000088 /* PlistPreview.swift */,
+				B20000000000000000000089 /* EnvSecretsRedactor.swift */,
 			);
 			path = Shared;
 			sourceTree = "<group>";
@@ -252,6 +390,8 @@
 				B20000000000000000000017 /* FolderNameCellView.swift */,
 				B20000000000000000000019 /* FileIconCache.swift */,
 				B2000000000000000000002A /* FileItemLauncher.swift */,
+				B2000000000000000000002F /* FileItemActions.swift */,
+				B20000000000000000000036 /* ArchivePasswordPrompt.swift */,
 		B20000000000000000000020 /* FilePreviewPaneView.swift */,
 		B20000000000000000000006 /* Info.plist */,
 				B20000000000000000000007 /* FolderPreviewExtension.entitlements */,
@@ -377,7 +517,23 @@
 				A10000000000000000000014 /* PreviewSettings.swift in Sources */,
 				A10000000000000000000018 /* SharedPreferencesStore.swift in Sources */,
 				A10000000000000000000021 /* ArchiveEntryOpenBridge.swift in Sources */,
+				A10000000000000000000054 /* ArchiveDMGMountBridge.swift in Sources */,
+				A10000000000000000000030 /* RecentPreviewBridge.swift in Sources */,
+				A10000000000000000000040 /* FavoritesStore.swift in Sources */,
+				A10000000000000000000036 /* LibraryPageView.swift in Sources */,
+				A10000000000000000000056 /* DiagnosticsExporter.swift in Sources */,
+				A10000000000000000000057 /* DirscopeMenuBarExtra.swift in Sources */,
 				A10000000000000000000015 /* PreviewColumn.swift in Sources */,
+				A10000000000000000000080 /* FolderWatcher.swift in Sources */,
+				A10000000000000000000081 /* PathClipboardStore.swift in Sources */,
+				A10000000000000000000082 /* ArchiveBookmarksStore.swift in Sources */,
+				A10000000000000000000084 /* MailboxPreview.swift in Sources */,
+				A10000000000000000000085 /* MsgMessagePreview.swift in Sources */,
+				A10000000000000000000086 /* ChatExportPreview.swift in Sources */,
+				A10000000000000000000087 /* SQLitePreview.swift in Sources */,
+				A10000000000000000000088 /* PlistPreview.swift in Sources */,
+				A10000000000000000000089 /* EnvSecretsRedactor.swift in Sources */,
+				A10000000000000000000090 /* FolderCompareEngine.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -395,21 +551,55 @@
 				B10000000000000000000010 /* FolderNameCellView.swift in Sources */,
 				B10000000000000000000012 /* FileIconCache.swift in Sources */,
 				B1000000000000000000001C /* FileItemLauncher.swift in Sources */,
+				B1000000000000000000002F /* FileItemActions.swift in Sources */,
 		B10000000000000000000013 /* FilePreviewPaneView.swift in Sources */,
 		B10000000000000000000014 /* InlineFilePreviewLoader.swift in Sources */,
 				B10000000000000000000015 /* RichTextPreviewSupport.swift in Sources */,
 				B10000000000000000000021 /* OfficeDocumentPreview.swift in Sources */,
+				B10000000000000000000031 /* FormattedPreviewWebKit.swift in Sources */,
 				B10000000000000000000003 /* FileItem.swift in Sources */,
 				B10000000000000000000004 /* FolderContentLoader.swift in Sources */,
 				B10000000000000000000011 /* ArchiveContentLoader.swift in Sources */,
 				B1000000000000000000001A /* ZipArchiveReader.swift in Sources */,
 				B1000000000000000000001E /* TarArchiveReader.swift in Sources */,
+				B10000000000000000000034 /* PartialListingStore.swift in Sources */,
+				B10000000000000000000035 /* ArchivePasswordSession.swift in Sources */,
+				B10000000000000000000036 /* ArchivePasswordPrompt.swift in Sources */,
 				B1000000000000000000001B /* ArchiveSandboxAccess.swift in Sources */,
 				B1000000000000000000000B /* PreviewSettings.swift in Sources */,
 				B10000000000000000000019 /* SharedPreferencesStore.swift in Sources */,
 				B1000000000000000000001D /* ArchiveEntryOpenBridge.swift in Sources */,
+				B10000000000000000000054 /* ArchiveDMGMountBridge.swift in Sources */,
+				B10000000000000000000055 /* FileItemDragSupport.swift in Sources */,
+				B10000000000000000000030 /* RecentPreviewBridge.swift in Sources */,
+				B10000000000000000000040 /* FavoritesStore.swift in Sources */,
 				B1000000000000000000000C /* PreviewColumn.swift in Sources */,
+				B10000000000000000000060 /* PreviewSmartFilter.swift in Sources */,
 				B1000000000000000000000D /* PreviewTheme.swift in Sources */,
+				B10000000000000000000050 /* GitStatusIndex.swift in Sources */,
+				B10000000000000000000051 /* ContentSearchIndex.swift in Sources */,
+				B10000000000000000000052 /* TextDiffEngine.swift in Sources */,
+				B10000000000000000000053 /* BinaryHexPreview.swift in Sources */,
+				B10000000000000000000061 /* CloudFileAccess.swift in Sources */,
+				B10000000000000000000062 /* ParquetFooterReader.swift in Sources */,
+				B10000000000000000000063 /* StructuredDataPreview.swift in Sources */,
+				B10000000000000000000070 /* UtilityWorkLimiter.swift in Sources */,
+				B10000000000000000000071 /* SmartViewsStore.swift in Sources */,
+				B10000000000000000000072 /* DuplicateFinder.swift in Sources */,
+				B10000000000000000000073 /* FileChecksum.swift in Sources */,
+				B10000000000000000000074 /* ZipCompressBridge.swift in Sources */,
+				B10000000000000000000075 /* FolderSizeRollup.swift in Sources */,
+				B10000000000000000000076 /* EmailMessagePreview.swift in Sources */,
+				B10000000000000000000080 /* FolderWatcher.swift in Sources */,
+				B10000000000000000000081 /* PathClipboardStore.swift in Sources */,
+				B10000000000000000000082 /* ArchiveBookmarksStore.swift in Sources */,
+				B10000000000000000000083 /* ListingPrintExport.swift in Sources */,
+				B10000000000000000000084 /* MailboxPreview.swift in Sources */,
+				B10000000000000000000085 /* MsgMessagePreview.swift in Sources */,
+				B10000000000000000000086 /* ChatExportPreview.swift in Sources */,
+				B10000000000000000000087 /* SQLitePreview.swift in Sources */,
+				B10000000000000000000088 /* PlistPreview.swift in Sources */,
+				B10000000000000000000089 /* EnvSecretsRedactor.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

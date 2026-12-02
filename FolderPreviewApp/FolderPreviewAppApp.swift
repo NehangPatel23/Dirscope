@@ -17,6 +17,11 @@ struct FolderPreviewAppApp: App {
     }
 
     var body: some Scene {
+        appScenes
+    }
+
+    @SceneBuilder
+    private var appScenes: some Scene {
         WindowGroup {
             if ArchiveEntryOpenBridge.isBackgroundOpenHelperMode {
                 BackgroundHelperRootView()
@@ -35,6 +40,15 @@ struct FolderPreviewAppApp: App {
                 EmptyView()
             } else {
                 SettingsView()
+            }
+        }
+
+        // Omitted in helper runs via `.accessory` activation policy (no menu-bar presence).
+        MenuBarExtra(AppBranding.name, systemImage: "scope") {
+            if ArchiveEntryOpenBridge.isBackgroundOpenHelperMode {
+                EmptyView()
+            } else {
+                DirscopeMenuBarExtra()
             }
         }
     }
@@ -61,6 +75,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.setActivationPolicy(.accessory)
         }
         ArchiveEntryOpenBridge.processPendingOpenOnLaunch()
+        _ = ArchiveDMGMountBridge.processPendingMountIfNeeded()
+        _ = ArchiveDMGMountBridge.processPendingDetachIfNeeded()
+        // Zip compress helper runs in the Quick Look / shared extension module; the host
+        // reloads pending archive opens via ArchiveEntryOpenBridge above.
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -68,6 +86,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ArchiveEntryOpenBridge.promoteToForegroundApp()
         }
         _ = ArchiveEntryOpenBridge.processPendingOpenIfNeeded()
+        _ = ArchiveDMGMountBridge.processPendingMountIfNeeded()
+        _ = ArchiveDMGMountBridge.processPendingDetachIfNeeded()
     }
 
     func applicationWillTerminate(_ notification: Notification) {

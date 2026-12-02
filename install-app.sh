@@ -53,6 +53,21 @@ bundle_7zz_into_app() {
   fi
 }
 
+# Bundling 7zz or clearing xattrs after copy can invalidate the seal — always re-sign.
+resign_app_bundle() {
+  local app_path="$1"
+  local seven_zip="${app_path}/Contents/Resources/7zz"
+  local appex="${app_path}/Contents/PlugIns/FolderPreviewExtension.appex"
+
+  if [[ -f "${seven_zip}" ]]; then
+    codesign --force --options runtime --sign - "${seven_zip}"
+  fi
+  if [[ -d "${appex}" ]]; then
+    codesign --force --options runtime --sign - "${appex}"
+  fi
+  codesign --force --options runtime --sign - "${app_path}"
+}
+
 echo "Building Dirscope..."
 clear_codesign_xattrs
 if ! $SKIP_ICONS; then
@@ -77,21 +92,21 @@ fi
 
 bundle_7zz_into_app "${SOURCE_APP}"
 xattr -cr "${SOURCE_APP}" 2>/dev/null || true
-
-# Bundling 7zz after xcodebuild invalidates the seal — re-sign ad-hoc before install.
-if [[ -f "${SOURCE_APP}/Contents/Resources/7zz" ]]; then
-  codesign --force --options runtime --sign - "${SOURCE_APP}/Contents/Resources/7zz"
-fi
-APPEX="${SOURCE_APP}/Contents/PlugIns/FolderPreviewExtension.appex"
-if [[ -d "${APPEX}" ]]; then
-  codesign --force --options runtime --sign - "${APPEX}"
-fi
-codesign --force --options runtime --sign - "${SOURCE_APP}"
+echo "Re-signing build products after bundling nested tools..."
+resign_app_bundle "${SOURCE_APP}"
+codesign --verify --deep --strict "${SOURCE_APP}"
 
 echo "Installing to ${DEST_APP}..."
 rm -rf "$DEST_APP"
 ditto "$SOURCE_APP" "$DEST_APP"
+# Desktop/iCloud copies can attach FinderInfo xattrs that invalidate the seal.
 xattr -cr "$DEST_APP" 2>/dev/null || true
+echo "Re-signing installed app..."
+resign_app_bundle "${DEST_APP}"
+if ! codesign --verify --deep --strict "${DEST_APP}"; then
+  echo "Install failed: ${DEST_APP} has an invalid code signature." >&2
+  exit 1
+fi
 
 CONTAINER_PREFS="${HOME}/Library/Containers/com.folderpreview.app.preview/Data/Library/Application Support/Dirscope/Preferences.plist"
 LEGACY_PREFS="${HOME}/Library/Application Support/Dirscope/Preferences.plist"
@@ -101,6 +116,12 @@ if [[ -f "${LEGACY_PREFS}" ]]; then
   echo "Synced preferences to Quick Look extension container."
 fi
 
+APPEX_DEST="${DEST_APP}/Contents/PlugIns/FolderPreviewExtension.appex"
+if [[ -d "${APPEX_DEST}" ]]; then
+  # Prefer the /Applications copy over leftover DerivedData or /tmp builds.
+  /usr/bin/pluginkit -a "${APPEX_DEST}" >/dev/null 2>&1 || true
+  /usr/bin/pluginkit -e use -i com.folderpreview.app.preview >/dev/null 2>&1 || true
+fi
 /usr/bin/qlmanage -r >/dev/null 2>&1 || true
 
 HELPER_BIN="${DEST_APP}/Contents/MacOS/Dirscope"
@@ -108,6 +129,8 @@ LAUNCH_AGENT="${HOME}/Library/LaunchAgents/com.folderpreview.app.openhelper.plis
 if [[ -x "${HELPER_BIN}" ]]; then
   echo "Installing background archive-open helper..."
   mkdir -p "${HOME}/Library/LaunchAgents"
+  # Use /usr/bin/open -na so Login Items attribute the helper to Dirscope.app
+  # (raw Contents/MacOS/Dirscope shows as a duplicate "exec" entry).
   cat > "${LAUNCH_AGENT}" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -117,7 +140,10 @@ if [[ -x "${HELPER_BIN}" ]]; then
   <string>com.folderpreview.app.openhelper</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${HELPER_BIN}</string>
+    <string>/usr/bin/open</string>
+    <string>-na</string>
+    <string>${DEST_APP}</string>
+    <string>--args</string>
     <string>-backgroundOpenHelper</string>
   </array>
   <key>RunAtLoad</key>

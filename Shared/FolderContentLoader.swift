@@ -1,4 +1,6 @@
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 enum FolderContentLoader {
     private static let resourceKeys: [URLResourceKey] = [
@@ -7,16 +9,21 @@ enum FolderContentLoader {
         .contentModificationDateKey,
         .creationDateKey,
         .contentAccessDateKey,
-        .addedToDirectoryDateKey
+        .addedToDirectoryDateKey,
+        .isSymbolicLinkKey,
+        .tagNamesKey,
+        URLResourceKey("NSURLOwnerAccountNameKey")
     ]
 
     /// Loads only the immediate children of a folder. Used for interactive tree expansion.
     static func loadImmediateChildren(of folderURL: URL) -> [FileItem] {
-        sorted(loadSingleDirectory(folderURL, pathPrefix: ""))
+        let items = sorted(loadSingleDirectory(folderURL, pathPrefix: ""))
+        return PartialListingStore.makePage(fullListing: items, context: .nestedFolder(folderURL))
     }
 
     static func loadContents(of folderURL: URL) -> [FileItem] {
-        sorted(loadSingleDirectory(folderURL, pathPrefix: ""))
+        let items = sorted(loadSingleDirectory(folderURL, pathPrefix: ""))
+        return PartialListingStore.makePage(fullListing: items, context: .rootFolder(folderURL))
     }
 
     static func sorted(_ items: [FileItem]) -> [FileItem] {
@@ -45,7 +52,17 @@ enum FolderContentLoader {
         return urls.compactMap { url -> FileItem? in
             guard let values = try? url.resourceValues(forKeys: keys) else { return nil }
             let relative = pathPrefix.isEmpty ? url.lastPathComponent : "\(pathPrefix)/\(url.lastPathComponent)"
-            return FileItem.from(url: url, resourceValues: values, relativePath: relative)
+            let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+            let owner = (values.allValues[URLResourceKey("NSURLOwnerAccountNameKey")] as? String)
+                ?? (attrs?[.ownerAccountName] as? String)
+            let permissions = attrs?[.posixPermissions] as? Int
+            return FileItem.from(
+                url: url,
+                resourceValues: values,
+                relativePath: relative,
+                ownerAccountName: owner,
+                posixPermissions: permissions
+            )
         }
     }
 
@@ -80,6 +97,40 @@ enum FolderContentLoader {
                 return lhs.isContainer && !rhs.isContainer
             }
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    struct ImagePixelDimensions {
+        let width: Int
+        let height: Int
+    }
+
+    static func itemsWithImageDimensions(_ items: [FileItem]) -> [FileItem] {
+        items.map { item in
+            guard !item.isDirectory, item.pixelWidth == nil, item.pixelHeight == nil else { return item }
+            guard let dimensions = imagePixelDimensions(for: item.url) else { return item }
+            return item.withPixelDimensions(width: dimensions.width, height: dimensions.height)
+        }
+    }
+
+    static func imagePixelDimensions(for url: URL) -> ImagePixelDimensions? {
+        let ext = url.pathExtension
+        guard let type = UTType(filenameExtension: ext), type.conforms(to: .image) else { return nil }
+        guard type.identifier != "public.svg-image" else { return nil }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return nil }
+
+        let width = integerProperty(properties, kCGImagePropertyPixelWidth)
+        let height = integerProperty(properties, kCGImagePropertyPixelHeight)
+        guard let width, let height, width > 0, height > 0 else { return nil }
+        return ImagePixelDimensions(width: width, height: height)
+    }
+
+    private static func integerProperty(_ properties: [CFString: Any], _ key: CFString) -> Int? {
+        switch properties[key] {
+        case let value as Int: return value
+        case let value as NSNumber: return value.intValue
+        default: return nil
         }
     }
 }

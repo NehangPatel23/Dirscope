@@ -10,12 +10,12 @@ struct ExtensionPageView: View {
             SettingsGroup {
                 SettingsBlock(
                     title: "Go to System Settings",
-                    message: "Open General → Login Items & Extensions, then choose Quick Look.",
+                    message: "Open General → Login Items & Extensions, then open the Quick Look section (not only Login Items).",
                     systemImage: "1.circle"
                 )
                 SettingsBlock(
-                    title: "Activate Dirscope",
-                    message: "Switch on \(AppBranding.extensionDisplayName) so Finder can use it.",
+                    title: "Activate Dirscope under Quick Look",
+                    message: "Switch on \(AppBranding.extensionDisplayName) in Quick Look. A Login Items toggle alone does not load folder previews.",
                     systemImage: "2.circle",
                     showsDivider: true
                 )
@@ -37,7 +37,7 @@ struct ExtensionPageView: View {
             SettingsGroup {
                 SettingsBlock(
                     title: "If the old preview is still showing",
-                    message: "Close the Quick Look panel and try again. macOS may need a moment to register the new extension.",
+                    message: "Close Quick Look, confirm Dirscope is on under Quick Look (not just Login Items), then press Space again. If needed: qlmanage -r && killall Finder.",
                     systemImage: "arrow.clockwise"
                 )
                 SettingsBlock(

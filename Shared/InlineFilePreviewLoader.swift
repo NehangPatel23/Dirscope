@@ -27,7 +27,10 @@ enum InlineFilePreviewLoader {
         "swiftlint.yml", "clang-format", "clang-tidy"
     ]
 
-    private static let maxPreviewBytes = 512_000
+    static let maxPreviewBytes = 2_000_000
+    static let progressiveFirstChunkBytes = 131_072
+
+    static let truncationNotice = "\n\n… Preview truncated …"
 
     static func isTextPreviewable(_ url: URL) -> Bool {
         isTextPreviewable(fileName: url.lastPathComponent)
@@ -51,7 +54,21 @@ enum InlineFilePreviewLoader {
     }
 
     static func loadText(from url: URL) -> String? {
-        var loaded: String?
+        guard let data = readPreviewData(from: url) else { return nil }
+        return decodeText(from: data.bytes, fileLargerThanCap: data.fileExceedsCap)
+    }
+
+    static func loadText(from data: Data, fileLargerThanCap: Bool = false) -> String? {
+        decodeText(from: data, fileLargerThanCap: fileLargerThanCap)
+    }
+
+    struct PreviewData {
+        let bytes: Data
+        let fileExceedsCap: Bool
+    }
+
+    static func readPreviewData(from url: URL) -> PreviewData? {
+        var loaded: Data?
         var coordinatorError: NSError?
         let coordinator = NSFileCoordinator()
 
@@ -60,21 +77,45 @@ enum InlineFilePreviewLoader {
             options: [.withoutChanges],
             error: &coordinatorError
         ) { readURL in
-            guard let data = try? Data(contentsOf: readURL, options: [.mappedIfSafe]) else { return }
-            loaded = decodeText(from: data)
+            let values = try? readURL.resourceValues(forKeys: [.fileSizeKey])
+            let fileSize = values?.fileSize ?? 0
+            let handle = try? FileHandle(forReadingFrom: readURL)
+            defer { try? handle?.close() }
+            if let handle {
+                let capped = min(max(fileSize, 0), maxPreviewBytes + 1)
+                loaded = try? handle.read(upToCount: capped)
+            } else {
+                loaded = try? Data(contentsOf: readURL, options: [.mappedIfSafe])
+            }
         }
 
-        return loaded
+        guard let loaded else { return nil }
+        let exceeds = loaded.count > maxPreviewBytes
+        let bytes = exceeds ? Data(loaded.prefix(maxPreviewBytes)) : loaded
+        return PreviewData(bytes: bytes, fileExceedsCap: exceeds)
     }
 
-    static func decodeText(from data: Data) -> String? {
-        if data.count > maxPreviewBytes {
-            let prefix = data.prefix(maxPreviewBytes)
-            let body = String(data: prefix, encoding: .utf8)
-                ?? String(data: prefix, encoding: .ascii)
-                ?? ""
-            return body + "\n\n… Preview truncated …"
+    static func decodeText(from data: Data, fileLargerThanCap: Bool = false) -> String? {
+        guard !data.isEmpty else { return nil }
+        let body = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .ascii)
+        guard let body else { return nil }
+        if fileLargerThanCap || data.count >= maxPreviewBytes {
+            return body + truncationNotice
         }
-        return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii)
+        return body
+    }
+
+    static func progressiveChunks(from data: Data, fileLargerThanCap: Bool) -> (initial: String, full: String)? {
+        guard let full = decodeText(from: data, fileLargerThanCap: fileLargerThanCap) else { return nil }
+        if data.count <= progressiveFirstChunkBytes {
+            return (full, full)
+        }
+        let firstSlice = data.prefix(progressiveFirstChunkBytes)
+        guard let initial = String(data: firstSlice, encoding: .utf8)
+            ?? String(data: firstSlice, encoding: .ascii) else {
+            return (full, full)
+        }
+        return (initial, full)
     }
 }

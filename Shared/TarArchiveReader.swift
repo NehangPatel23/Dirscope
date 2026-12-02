@@ -52,7 +52,7 @@ enum TarArchiveReader {
         if isGzipCompressed(raw) {
             return gunzip(raw)
         }
-        if isXzCompressed(raw) {
+        if isBzip2Compressed(raw) || isZstdCompressed(raw) || isXzCompressed(raw) {
             return nil
         }
         return raw
@@ -63,10 +63,77 @@ enum TarArchiveReader {
         if let decompressed = decompressedTarData(from: raw) {
             return decompressed
         }
+
+        let path = archiveURL.path.lowercased()
+        if path.hasSuffix(".tar.bz2") || isBzip2Compressed(raw) {
+            if let data = decompressBzip2(from: archiveURL), !data.isEmpty { return data }
+            if let data = decompressTarMemberFromArchive(from: archiveURL), !data.isEmpty { return data }
+        }
+        if path.hasSuffix(".tar.zst") || path.hasSuffix(".tzst") || isZstdCompressed(raw) {
+            if let data = decompressZstd(from: archiveURL), !data.isEmpty { return data }
+        }
         if isXzCompressed(raw) {
             return decompressXz(from: archiveURL)
         }
         return raw
+    }
+
+    static func isBzip2Compressed(_ data: Data) -> Bool {
+        data.count >= 3 && data[0] == 0x42 && data[1] == 0x5A && data[2] == 0x68
+    }
+
+    static func isZstdCompressed(_ data: Data) -> Bool {
+        data.count >= 4
+            && data[0] == 0x28
+            && data[1] == 0xB5
+            && data[2] == 0x2F
+            && data[3] == 0xFD
+    }
+
+    private static func decompressBzip2(from archiveURL: URL) -> Data? {
+        guard let localURL = ArchiveSandboxAccess.localReadableCopy(of: archiveURL) else { return nil }
+
+        let bzCandidates = [
+            URL(fileURLWithPath: "/usr/bin/bzcat"),
+            URL(fileURLWithPath: "/usr/bin/bunzip2")
+        ]
+        for executable in bzCandidates where FileManager.default.isExecutableFile(atPath: executable.path) {
+            if let data = TarArchiveProcessRunner.run(executable: executable, arguments: [localURL.path]), !data.isEmpty {
+                return data
+            }
+        }
+
+        return nil
+    }
+
+    private static func decompressTarMemberFromArchive(from archiveURL: URL) -> Data? {
+        guard let localURL = ArchiveSandboxAccess.localReadableCopy(of: archiveURL) else { return nil }
+        return TarArchiveProcessRunner.run(
+            executable: URL(fileURLWithPath: "/usr/bin/tar"),
+            arguments: ["-xO", "-f", localURL.path]
+        )
+    }
+
+    private static func decompressZstd(from archiveURL: URL) -> Data? {
+        guard let localURL = ArchiveSandboxAccess.localReadableCopy(of: archiveURL) else { return nil }
+
+        let zstdCandidates = [
+            URL(fileURLWithPath: "/usr/bin/zstd"),
+            URL(fileURLWithPath: "/opt/homebrew/bin/zstd"),
+            URL(fileURLWithPath: "/usr/local/bin/zstd")
+        ]
+        if let zstd = zstdCandidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) {
+            if let data = TarArchiveProcessRunner.run(executable: zstd, arguments: ["-dc", localURL.path]),
+               !data.isEmpty {
+                return data
+            }
+        }
+
+        guard let bundled = TarArchiveSevenZipTool.executable else { return nil }
+        return TarArchiveProcessRunner.run(
+            executable: bundled,
+            arguments: ["e", "-so", "-y", localURL.path]
+        )
     }
 
     private static func decompressXz(from archiveURL: URL) -> Data? {
@@ -276,5 +343,58 @@ enum TarArchiveReader {
 
     private static func isZeroBlock(_ header: Data.SubSequence) -> Bool {
         header.allSatisfy { $0 == 0 }
+    }
+}
+
+private enum TarArchiveSevenZipTool {
+    static var executable: URL? {
+        if let bundled = bundledSevenZipExecutable() { return bundled }
+        let candidates = [
+            "/opt/homebrew/bin/7zz",
+            "/opt/homebrew/bin/7z",
+            "/usr/local/bin/7zz",
+            "/usr/local/bin/7z"
+        ]
+        return candidates
+            .map { URL(fileURLWithPath: $0) }
+            .first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+
+    private static func bundledSevenZipExecutable() -> URL? {
+        let fileManager = FileManager.default
+        if let resourceURL = Bundle.main.url(forResource: "7zz", withExtension: nil),
+           fileManager.isExecutableFile(atPath: resourceURL.path) {
+            return resourceURL
+        }
+        let hostAppResources = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Contents/Resources/7zz")
+        if fileManager.isExecutableFile(atPath: hostAppResources.path) {
+            return hostAppResources
+        }
+        return nil
+    }
+}
+
+private enum TarArchiveProcessRunner {
+    static func run(executable: URL, arguments: [String]) -> Data? {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = Pipe()
+
+        do {
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0 else { return nil }
+            return stdout.fileHandleForReading.readDataToEndOfFile()
+        } catch {
+            return nil
+        }
     }
 }

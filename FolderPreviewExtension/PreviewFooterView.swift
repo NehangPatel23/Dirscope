@@ -10,10 +10,16 @@ final class PreviewFooterView: NSView {
     var onIconZoomChanged: ((Double) -> Void)?
     var onOpenRequested: (() -> Void)?
     var onMoveSelection: ((Int) -> Void)?
+    var onActionsMenuRequested: (() -> NSMenu?)?
+    var onPathNavigateBack: (() -> Void)?
+    var onPathSegmentActivated: ((Int) -> Void)?
+    var onExportListing: (() -> Void)?
+    var onCancelInFlightWork: (() -> Void)?
 
     private let pathIcon = NSImageView()
-    private let pathLabel = NSTextField(labelWithString: "")
+    private let pathSegmentsStack = NSStackView()
     private let pathGroup = NSStackView()
+    private var configuredPathComponents: [PathComponent] = []
     private let trailingStack = NSStackView()
     private let viewModeControl = NSSegmentedControl()
     private let navUpButton = NSButton()
@@ -22,6 +28,8 @@ final class PreviewFooterView: NSView {
     private let zoomSlider = NSSlider()
     private let zoomInIcon = NSImageView()
     private let openButton = NSButton(title: "Open with Dirscope…", target: nil, action: nil)
+    private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+    private let actionsButton = NSButton()
     private let topSeparator = NSBox()
 
     override init(frame frameRect: NSRect) {
@@ -36,6 +44,9 @@ final class PreviewFooterView: NSView {
 
     func configure(
         pathComponents: [PathComponent],
+        previewRootURL: URL?,
+        filesystemSegmentCount: Int,
+        iconMode: Bool,
         statusText: String,
         viewMode: PreviewViewMode,
         showPathBar: Bool,
@@ -43,8 +54,14 @@ final class PreviewFooterView: NSView {
     ) {
         let showPath = showPathBar && !pathComponents.isEmpty
         pathGroup.isHidden = !showPath
-        pathLabel.stringValue = Self.pathTitle(from: pathComponents)
-        pathLabel.toolTip = statusText
+        configuredPathComponents = pathComponents
+        rebuildPathSegments(
+            components: pathComponents,
+            previewRootURL: previewRootURL,
+            filesystemSegmentCount: filesystemSegmentCount,
+            iconMode: iconMode,
+            statusText: statusText
+        )
 
         let modeIndex = PreviewViewMode.allCases.firstIndex(of: viewMode) ?? 0
         if viewModeControl.selectedSegment != modeIndex {
@@ -57,6 +74,11 @@ final class PreviewFooterView: NSView {
     func setOpenEnabled(_ enabled: Bool) {
         openButton.isHidden = !enabled
         openButton.isEnabled = enabled
+    }
+
+    func setCancelVisible(_ visible: Bool) {
+        cancelButton.isHidden = !visible
+        cancelButton.isEnabled = visible
     }
 
     func refreshAppearance() {
@@ -80,12 +102,12 @@ final class PreviewFooterView: NSView {
         pathIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Path")
         pathIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
 
-        pathLabel.translatesAutoresizingMaskIntoConstraints = false
-        pathLabel.font = .systemFont(ofSize: 12)
-        pathLabel.textColor = .secondaryLabelColor
-        pathLabel.lineBreakMode = .byTruncatingHead
-        pathLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        pathLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        pathSegmentsStack.translatesAutoresizingMaskIntoConstraints = false
+        pathSegmentsStack.orientation = .horizontal
+        pathSegmentsStack.alignment = .centerY
+        pathSegmentsStack.spacing = 2
+        pathSegmentsStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pathSegmentsStack.setContentHuggingPriority(.defaultHigh, for: .horizontal)
 
         pathGroup.translatesAutoresizingMaskIntoConstraints = false
         pathGroup.orientation = .horizontal
@@ -96,7 +118,7 @@ final class PreviewFooterView: NSView {
 
         trailingStack.orientation = .horizontal
         trailingStack.alignment = .centerY
-        trailingStack.spacing = 12
+        trailingStack.spacing = 8
         trailingStack.detachesHiddenViews = true
         trailingStack.translatesAutoresizingMaskIntoConstraints = false
         trailingStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -111,9 +133,13 @@ final class PreviewFooterView: NSView {
         viewModeControl.target = self
         viewModeControl.action = #selector(viewModeChanged)
         viewModeControl.setContentCompressionResistancePriority(.required, for: .horizontal)
+        viewModeControl.setAccessibilityLabel("View mode")
+        viewModeControl.setAccessibilityHelp("Switch between list and icon view")
 
         configureNavButton(navUpButton, symbol: "chevron.up", description: "Previous item", action: #selector(navigateUp))
         configureNavButton(navDownButton, symbol: "chevron.down", description: "Next item", action: #selector(navigateDown))
+        navUpButton.setAccessibilityLabel("Previous item")
+        navDownButton.setAccessibilityLabel("Next item")
 
         configureZoomIcon(zoomOutIcon, symbol: "minus.magnifyingglass", description: "Zoom out")
         configureZoomIcon(zoomInIcon, symbol: "plus.magnifyingglass", description: "Zoom in")
@@ -124,6 +150,7 @@ final class PreviewFooterView: NSView {
         zoomSlider.target = self
         zoomSlider.action = #selector(zoomChanged)
         zoomSlider.isContinuous = true
+        zoomSlider.setAccessibilityLabel("Icon and row zoom")
 
         openButton.translatesAutoresizingMaskIntoConstraints = false
         openButton.bezelStyle = .rounded
@@ -134,12 +161,40 @@ final class PreviewFooterView: NSView {
         openButton.isHidden = true
         openButton.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        cancelButton.translatesAutoresizingMaskIntoConstraints = false
+        cancelButton.bezelStyle = .rounded
+        cancelButton.controlSize = .regular
+        cancelButton.font = .systemFont(ofSize: 13)
+        cancelButton.target = self
+        cancelButton.action = #selector(cancelRequested)
+        cancelButton.isHidden = true
+        cancelButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        cancelButton.setAccessibilityLabel("Cancel in-flight work")
+
+        actionsButton.translatesAutoresizingMaskIntoConstraints = false
+        actionsButton.bezelStyle = .flexiblePush
+        actionsButton.controlSize = .small
+        actionsButton.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "Actions")
+        actionsButton.imagePosition = .imageOnly
+        actionsButton.toolTip = "Actions"
+        actionsButton.target = self
+        actionsButton.action = #selector(showActionsMenu)
+        actionsButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        actionsButton.setAccessibilityLabel("Actions")
+        actionsButton.setAccessibilityRole(.popUpButton)
+        openButton.setAccessibilityLabel("Open with Dirscope")
+        pathIcon.setAccessibilityHidden(true)
+        zoomOutIcon.setAccessibilityHidden(true)
+        zoomInIcon.setAccessibilityHidden(true)
+
         pathIcon.widthAnchor.constraint(equalToConstant: 14).isActive = true
         pathIcon.heightAnchor.constraint(equalToConstant: 14).isActive = true
         pathGroup.addArrangedSubview(pathIcon)
-        pathGroup.addArrangedSubview(pathLabel)
+        pathGroup.addArrangedSubview(pathSegmentsStack)
         trailingStack.addArrangedSubview(pathGroup)
+        trailingStack.addArrangedSubview(cancelButton)
         trailingStack.addArrangedSubview(openButton)
+        trailingStack.addArrangedSubview(actionsButton)
 
         addSubview(topSeparator)
         addSubview(viewModeControl)
@@ -210,10 +265,52 @@ final class PreviewFooterView: NSView {
         view.image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
     }
 
-    private static func pathTitle(from components: [PathComponent]) -> String {
-        let names = components.map(\.name).filter { !$0.isEmpty }
-        guard !names.isEmpty else { return "" }
-        return names.joined(separator: "  ›  ") + "  ›"
+    private func rebuildPathSegments(
+        components: [PathComponent],
+        previewRootURL: URL?,
+        filesystemSegmentCount: Int,
+        iconMode: Bool,
+        statusText: String
+    ) {
+        pathSegmentsStack.arrangedSubviews.forEach { view in
+            pathSegmentsStack.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+
+        for (index, component) in components.enumerated() where !component.name.isEmpty {
+            if index > 0 {
+                let separator = NSTextField(labelWithString: "›")
+                separator.font = .systemFont(ofSize: 11, weight: .medium)
+                separator.textColor = .tertiaryLabelColor
+                separator.setContentHuggingPriority(.required, for: .horizontal)
+                pathSegmentsStack.addArrangedSubview(separator)
+            }
+
+            let navigable = component.isNavigable(
+                previewRootURL: previewRootURL,
+                index: index,
+                filesystemSegmentCount: filesystemSegmentCount,
+                iconMode: iconMode
+            )
+
+            let button = NSButton(title: component.name, target: self, action: #selector(pathSegmentPressed(_:)))
+            button.tag = index
+            button.isBordered = false
+            button.font = .systemFont(ofSize: 12, weight: navigable ? .medium : .regular)
+            button.contentTintColor = navigable ? .labelColor : .secondaryLabelColor
+            button.toolTip = statusText
+            button.isEnabled = navigable
+            button.setButtonType(.momentaryChange)
+            button.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let pathHint = navigable ? "Navigate to \(component.name)" : component.name
+            button.setAccessibilityLabel(pathHint)
+            button.setAccessibilityRole(.button)
+            if !statusText.isEmpty {
+                button.setAccessibilityHelp(statusText)
+            }
+            pathSegmentsStack.addArrangedSubview(button)
+        }
     }
 
     @objc private func viewModeChanged() {
@@ -231,12 +328,26 @@ final class PreviewFooterView: NSView {
         onOpenRequested?()
     }
 
+    @objc private func cancelRequested() {
+        onCancelInFlightWork?()
+    }
+
     @objc private func navigateUp() {
         onMoveSelection?(-1)
     }
 
     @objc private func navigateDown() {
         onMoveSelection?(1)
+    }
+
+    @objc private func pathSegmentPressed(_ sender: NSButton) {
+        onPathSegmentActivated?(sender.tag)
+    }
+
+    @objc private func showActionsMenu() {
+        guard let menu = onActionsMenuRequested?() else { return }
+        let point = NSPoint(x: actionsButton.bounds.minX, y: actionsButton.bounds.maxY + 4)
+        menu.popUp(positioning: nil, at: point, in: actionsButton)
     }
 }
 
@@ -245,7 +356,23 @@ struct PathComponent {
     let url: URL?
     let icon: NSImage?
 
-    static func build(for url: URL, isArchive: Bool) -> [PathComponent] {
+    func isNavigable(
+        previewRootURL: URL?,
+        index: Int,
+        filesystemSegmentCount: Int,
+        iconMode: Bool
+    ) -> Bool {
+        if index >= filesystemSegmentCount {
+            return iconMode
+        }
+        guard let previewRootURL, let url else { return false }
+        let rootPath = previewRootURL.standardizedFileURL.path
+        let segmentPath = url.standardizedFileURL.path
+        if rootPath.hasPrefix(segmentPath + "/") { return false }
+        return segmentPath == rootPath || segmentPath.hasPrefix(rootPath + "/")
+    }
+
+    static func build(for url: URL, isArchive: Bool, iconDrillTitles: [String] = []) -> [PathComponent] {
         var components: [PathComponent] = []
         components.append(PathComponent(
             name: FileManager.default.displayName(atPath: "/"),
@@ -278,6 +405,14 @@ struct PathComponent {
                 current.deleteLastPathComponent()
             }
             components.append(contentsOf: chain)
+        }
+
+        for title in iconDrillTitles {
+            components.append(PathComponent(
+                name: title,
+                url: nil,
+                icon: NSImage(named: NSImage.folderName)
+            ))
         }
 
         return components
