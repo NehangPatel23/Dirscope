@@ -69,15 +69,16 @@ final class GitStatusIndex {
     }
 
     private static func findRepositoryRoot(startingAt url: URL) -> URL? {
-        var current = url.hasDirectoryPath ? url : url.deletingLastPathComponent()
+        var current = (url.hasDirectoryPath ? url : url.deletingLastPathComponent()).standardizedFileURL
         let fm = FileManager.default
-        while true {
+        // Cap the walk so a sandbox path quirk cannot spin forever and exhaust memory.
+        for _ in 0..<64 {
             let git = current.appendingPathComponent(".git")
             var isDir: ObjCBool = false
             if fm.fileExists(atPath: git.path, isDirectory: &isDir) {
                 return current
             }
-            let parent = current.deletingLastPathComponent()
+            let parent = current.deletingLastPathComponent().standardizedFileURL
             if parent.path == current.path { break }
             current = parent
         }

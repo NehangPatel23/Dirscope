@@ -2,47 +2,19 @@ import AppKit
 import QuickLookUI
 import UniformTypeIdentifiers
 
-enum AgentDebugLog {
-    // #region agent log
-    static func write(location: String, message: String, hypothesisId: String, data: [String: Any] = [:]) {
-        let payload: [String: Any] = [
-            "sessionId": "ff7b87",
-            "runId": "run1",
-            "hypothesisId": hypothesisId,
-            "location": location,
-            "message": message,
-            "data": data,
-            "timestamp": Int(Date().timeIntervalSince1970 * 1000)
-        ]
-        guard JSONSerialization.isValidJSONObject(payload),
-              let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
-        var line = body
-        line.append(0x0A)
-        let url = URL(fileURLWithPath: "/Users/nehangpatel/Desktop/Dirscope - Folder Preview App/.cursor/debug-ff7b87.log")
-        if !FileManager.default.fileExists(atPath: url.path) {
-            try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            FileManager.default.createFile(atPath: url.path, contents: nil)
-        }
-        if let handle = try? FileHandle(forWritingTo: url) {
-            handle.seekToEndOfFile()
-            handle.write(line)
-            try? handle.close()
-        }
-        var request = URLRequest(url: URL(string: "http://127.0.0.1:7675/ingest/b7ff33ef-71a8-43e2-9d29-6c51f218e667")!)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("ff7b87", forHTTPHeaderField: "X-Debug-Session-Id")
-        request.httpBody = body
-        URLSession.shared.dataTask(with: request).resume()
-    }
-    // #endregion
-}
-
 final class PreviewViewController: NSViewController, QLPreviewingController, QLPreviewPanelDelegate {
     private let tableView = FolderContentsTableView()
     private let collectionView = FolderContentsCollectionView()
     private let previewPane = FilePreviewPaneView()
-    private let paneSeparator = NSBox()
+    private let paneSeparator = PaneDividerView()
+    private var previewPaneWidthConstraint: NSLayoutConstraint?
+    private var previewPaneWidth = PreviewLayout.previewPaneWidth
+    private var dividerDragStartX: CGFloat = 0
+    private var dividerDragStartWidth: CGFloat = 0
+    private var isDraggingDivider = false
+    private var lastLaidOutPanelWidth: CGFloat = 0
+    private let filterBar = NSView()
+    private let filterBarHairline = NSBox()
     private let footerView = PreviewFooterView()
     private let emptyStateView = EmptyStateView()
     private let filterField = NSSearchField()
@@ -104,6 +76,9 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         rootView.onEffectiveAppearanceChanged = { [weak self] in
             guard let self else { return }
             PreviewTheme.refreshSurfaceBackground(on: self.view)
+            PreviewTheme.refreshChromeBackground(on: self.filterBar)
+            PreviewTheme.applyHairline(self.filterBarHairline)
+            self.paneSeparator.needsDisplay = true
             self.previewPane.refreshAppearance()
             self.footerView.refreshAppearance()
         }
@@ -115,9 +90,6 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             self?.focusFileList()
         }
         installKeyMonitor()
-        // #region agent log
-        AgentDebugLog.write(location: "PreviewViewController.loadView", message: "preview controller loaded", hypothesisId: "H8")
-        // #endregion
 
         NotificationCenter.default.addObserver(
             self,
@@ -363,9 +335,6 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
 
     override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
         panel.delegate = self
-        // #region agent log
-        AgentDebugLog.write(location: "PreviewViewController.beginPreviewPanelControl", message: "panel control began", hypothesisId: "H12")
-        // #endregion
     }
 
     override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
@@ -375,20 +344,6 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     }
 
     func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
-        // #region agent log
-        AgentDebugLog.write(
-            location: "PreviewViewController.previewPanel.handleEvent",
-            message: "panel event",
-            hypothesisId: "H12",
-            data: [
-                "type": Int(event.type.rawValue),
-                "keyCode": Int(event.keyCode),
-                "isArchive": isArchive,
-                "selected": tableView.selectedRow
-            ]
-        )
-        // #endregion
-
         if isArchive,
            (event.type == .leftMouseDown || event.type == .leftMouseUp),
            event.clickCount >= 2 {
@@ -412,33 +367,11 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
             guard let self else { return event }
-            // #region agent log
-            AgentDebugLog.write(
-                location: "PreviewViewController.keyMonitor",
-                message: "local event",
-                hypothesisId: "H17",
-                data: [
-                    "type": Int(event.type.rawValue),
-                    "keyCode": Int(event.keyCode),
-                    "windowNil": event.window == nil,
-                    "viewWindowNil": self.view.window == nil,
-                    "selected": self.tableView.selectedRow
-                ]
-            )
-            // #endregion
             guard event.type == .keyDown else { return event }
             let dropped = event.window != nil && event.window !== self.view.window && self.view.window != nil
             if dropped { return event }
             return self.handleNavigationKey(event) ? nil : event
         }
-        // #region agent log
-        AgentDebugLog.write(
-            location: "PreviewViewController.installKeyMonitor",
-            message: "local monitor ready",
-            hypothesisId: "H17",
-            data: ["acceptsPanelControl": true]
-        )
-        // #endregion
     }
 
     private func removeKeyMonitor() {
@@ -652,6 +585,35 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         if let window = view.window {
             window.setContentSize(PreviewLayout.contentSize)
         }
+        applyStoredPreviewPaneWidth()
+    }
+
+    private func applyStoredPreviewPaneWidth() {
+        let panelWidth = view.bounds.width
+        guard panelWidth > 0 else { return }
+        let proposed = CGFloat(PreviewSettings.previewPaneFraction) * panelWidth
+        setPreviewPaneWidth(proposed, persist: false)
+    }
+
+    private func setPreviewPaneWidth(_ proposed: CGFloat, persist: Bool) {
+        let panelWidth = max(view.bounds.width, PreviewLayout.defaultWidth)
+        let clamped = PreviewLayout.clampedPreviewPaneWidth(proposed, panelWidth: panelWidth)
+        previewPaneWidth = clamped
+        if previewPaneWidthConstraint?.constant != clamped {
+            previewPaneWidthConstraint?.constant = clamped
+            view.layoutSubtreeIfNeeded()
+            syncTableScrollerInsets()
+            syncTableDocumentFrame()
+        }
+        if persist {
+            persistPreviewPaneWidth()
+        }
+    }
+
+    private func persistPreviewPaneWidth() {
+        let panelWidth = view.bounds.width
+        guard panelWidth > 0 else { return }
+        PreviewSettings.previewPaneFraction = Double(previewPaneWidth / panelWidth)
     }
 
     private func setupUI() {
@@ -663,44 +625,67 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         tableScrollView.hasVerticalScroller = true
         tableScrollView.hasHorizontalScroller = false
         tableScrollView.autohidesScrollers = true
-        tableScrollView.scrollerStyle = .legacy
+        tableScrollView.scrollerStyle = .overlay
         tableScrollView.documentView = tableView
         tableView.frame = NSRect(
             x: 0,
             y: 0,
             width: PreviewLayout.listPaneWidth,
-            height: PreviewLayout.defaultHeight - PreviewFooterView.totalHeight
+            height: PreviewLayout.defaultHeight - PreviewTheme.toolbarHeight - PreviewFooterView.totalHeight
         )
 
         collectionView.translatesAutoresizingMaskIntoConstraints = false
 
-        paneSeparator.boxType = .separator
         paneSeparator.translatesAutoresizingMaskIntoConstraints = false
+        paneSeparator.onDragBegan = { [weak self] windowX in
+            guard let self else { return }
+            self.isDraggingDivider = true
+            self.dividerDragStartX = windowX
+            self.dividerDragStartWidth = self.previewPaneWidth
+        }
+        paneSeparator.onDragMoved = { [weak self] windowX in
+            guard let self else { return }
+            let delta = self.dividerDragStartX - windowX
+            self.setPreviewPaneWidth(self.dividerDragStartWidth + delta, persist: false)
+        }
+        paneSeparator.onDragEnded = { [weak self] in
+            guard let self else { return }
+            self.isDraggingDivider = false
+            self.persistPreviewPaneWidth()
+        }
+
+        filterBar.translatesAutoresizingMaskIntoConstraints = false
+        PreviewTheme.applyChromeBackground(to: filterBar)
+
+        filterBarHairline.translatesAutoresizingMaskIntoConstraints = false
+        PreviewTheme.applyHairline(filterBarHairline)
 
         previewPane.translatesAutoresizingMaskIntoConstraints = false
         footerView.translatesAutoresizingMaskIntoConstraints = false
         emptyStateView.translatesAutoresizingMaskIntoConstraints = false
 
         filterField.translatesAutoresizingMaskIntoConstraints = false
-        filterField.placeholderString = "Filter"
+        filterField.placeholderString = "Search files"
         filterField.sendsSearchStringImmediately = true
         filterField.sendsWholeSearchString = false
         filterField.target = self
         filterField.action = #selector(filterFieldChanged)
-        filterField.font = .systemFont(ofSize: 12)
+        filterField.font = .systemFont(ofSize: 13)
+        filterField.controlSize = .regular
 
         filterModeControl.translatesAutoresizingMaskIntoConstraints = false
         filterModeControl.segmentCount = 2
         filterModeControl.setLabel("Name", forSegment: 0)
         filterModeControl.setLabel("Content", forSegment: 1)
         filterModeControl.selectedSegment = 0
-        filterModeControl.controlSize = .small
+        filterModeControl.segmentStyle = .rounded
+        filterModeControl.controlSize = .regular
         filterModeControl.target = self
         filterModeControl.action = #selector(filterModeChanged)
 
         filterKindPopup.translatesAutoresizingMaskIntoConstraints = false
-        filterKindPopup.controlSize = .small
-        filterKindPopup.font = .systemFont(ofSize: 11)
+        filterKindPopup.controlSize = .regular
+        filterKindPopup.font = .systemFont(ofSize: 12)
         filterKindPopup.target = self
         filterKindPopup.action = #selector(filterKindChanged)
         filterKindPopup.toolTip = "Filter by kind"
@@ -711,16 +696,16 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         filterKindPopup.selectItem(at: 0)
 
         filterTagPopup.translatesAutoresizingMaskIntoConstraints = false
-        filterTagPopup.controlSize = .small
-        filterTagPopup.font = .systemFont(ofSize: 11)
+        filterTagPopup.controlSize = .regular
+        filterTagPopup.font = .systemFont(ofSize: 12)
         filterTagPopup.target = self
         filterTagPopup.action = #selector(filterTagChanged)
         filterTagPopup.toolTip = "Filter by Finder tag"
         rebuildTagFilterPopup(tags: [])
 
         smartViewsPopup.translatesAutoresizingMaskIntoConstraints = false
-        smartViewsPopup.controlSize = .small
-        smartViewsPopup.font = .systemFont(ofSize: 11)
+        smartViewsPopup.controlSize = .regular
+        smartViewsPopup.font = .systemFont(ofSize: 12)
         smartViewsPopup.target = self
         smartViewsPopup.action = #selector(smartViewSelected)
         smartViewsPopup.toolTip = "Apply a saved view"
@@ -749,14 +734,6 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             } else {
                 self.tableView.moveSelection(vertically: delta)
             }
-            // #region agent log
-            AgentDebugLog.write(
-                location: "PreviewViewController.footerNav",
-                message: "footer move",
-                hypothesisId: "H18",
-                data: ["delta": delta, "selected": self.tableView.selectedRow]
-            )
-            // #endregion
         }
         footerView.onActionsMenuRequested = { [weak self] in
             self?.makeSelectionActionsMenu()
@@ -826,44 +803,58 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         collectionView.contextCopySHA256Action = #selector(actionCopySHA256)
         collectionView.contextCompressZipAction = #selector(actionCompressZip)
 
-        view.addSubview(filterModeControl)
-        view.addSubview(filterKindPopup)
-        view.addSubview(filterTagPopup)
-        view.addSubview(smartViewsPopup)
-        view.addSubview(filterField)
+        view.addSubview(filterBar)
+        filterBar.addSubview(filterModeControl)
+        filterBar.addSubview(filterKindPopup)
+        filterBar.addSubview(filterTagPopup)
+        filterBar.addSubview(smartViewsPopup)
+        filterBar.addSubview(filterField)
+        view.addSubview(filterBarHairline)
         view.addSubview(tableScrollView)
         view.addSubview(collectionView)
         view.addSubview(paneSeparator)
         view.addSubview(previewPane)
+        view.addSubview(paneSeparator, positioned: .above, relativeTo: previewPane)
         view.addSubview(footerView)
         view.addSubview(emptyStateView)
 
-        let listTop = tableScrollView.topAnchor.constraint(equalTo: filterField.bottomAnchor, constant: 4)
-        let collectionTop = collectionView.topAnchor.constraint(equalTo: filterField.bottomAnchor, constant: 4)
+        let listTop = tableScrollView.topAnchor.constraint(equalTo: filterBarHairline.bottomAnchor)
+        let collectionTop = collectionView.topAnchor.constraint(equalTo: filterBarHairline.bottomAnchor)
         listTopConstraint = listTop
         collectionTopConstraint = collectionTop
 
         NSLayoutConstraint.activate([
-            filterModeControl.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
-            filterModeControl.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
-            filterModeControl.widthAnchor.constraint(equalToConstant: 118),
+            filterBar.topAnchor.constraint(equalTo: view.topAnchor),
+            filterBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            filterBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            filterBar.heightAnchor.constraint(equalToConstant: PreviewTheme.toolbarHeight),
 
-            filterKindPopup.centerYAnchor.constraint(equalTo: filterField.centerYAnchor),
-            filterKindPopup.leadingAnchor.constraint(equalTo: filterModeControl.trailingAnchor, constant: 4),
-            filterKindPopup.widthAnchor.constraint(equalToConstant: 92),
+            filterModeControl.centerYAnchor.constraint(equalTo: filterBar.centerYAnchor),
+            filterModeControl.leadingAnchor.constraint(equalTo: filterBar.leadingAnchor, constant: 16),
+            filterModeControl.widthAnchor.constraint(equalToConstant: 128),
 
-            filterTagPopup.centerYAnchor.constraint(equalTo: filterField.centerYAnchor),
-            filterTagPopup.leadingAnchor.constraint(equalTo: filterKindPopup.trailingAnchor, constant: 4),
-            filterTagPopup.widthAnchor.constraint(equalToConstant: 88),
+            filterKindPopup.centerYAnchor.constraint(equalTo: filterBar.centerYAnchor),
+            filterKindPopup.leadingAnchor.constraint(equalTo: filterModeControl.trailingAnchor, constant: 8),
+            filterKindPopup.widthAnchor.constraint(equalToConstant: 124),
 
-            smartViewsPopup.centerYAnchor.constraint(equalTo: filterField.centerYAnchor),
-            smartViewsPopup.leadingAnchor.constraint(equalTo: filterTagPopup.trailingAnchor, constant: 4),
-            smartViewsPopup.widthAnchor.constraint(equalToConstant: 84),
+            filterTagPopup.centerYAnchor.constraint(equalTo: filterBar.centerYAnchor),
+            filterTagPopup.leadingAnchor.constraint(equalTo: filterKindPopup.trailingAnchor, constant: 6),
+            filterTagPopup.widthAnchor.constraint(equalToConstant: 100),
 
-            filterField.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
-            filterField.leadingAnchor.constraint(equalTo: smartViewsPopup.trailingAnchor, constant: 4),
-            filterField.trailingAnchor.constraint(equalTo: paneSeparator.leadingAnchor, constant: -8),
-            filterField.heightAnchor.constraint(equalToConstant: 24),
+            smartViewsPopup.centerYAnchor.constraint(equalTo: filterBar.centerYAnchor),
+            smartViewsPopup.leadingAnchor.constraint(equalTo: filterTagPopup.trailingAnchor, constant: 6),
+            smartViewsPopup.widthAnchor.constraint(equalToConstant: 96),
+
+            filterField.centerYAnchor.constraint(equalTo: filterBar.centerYAnchor),
+            filterField.leadingAnchor.constraint(equalTo: smartViewsPopup.trailingAnchor, constant: 10),
+            filterField.trailingAnchor.constraint(equalTo: filterBar.trailingAnchor, constant: -16),
+            filterField.heightAnchor.constraint(equalToConstant: 28),
+            filterField.widthAnchor.constraint(greaterThanOrEqualToConstant: 180),
+
+            filterBarHairline.topAnchor.constraint(equalTo: filterBar.bottomAnchor),
+            filterBarHairline.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            filterBarHairline.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            filterBarHairline.heightAnchor.constraint(equalToConstant: 1),
 
             listTop,
             tableScrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -875,23 +866,27 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             collectionView.trailingAnchor.constraint(equalTo: paneSeparator.leadingAnchor),
             collectionView.bottomAnchor.constraint(equalTo: footerView.topAnchor),
 
-            paneSeparator.topAnchor.constraint(equalTo: view.topAnchor),
+            paneSeparator.topAnchor.constraint(equalTo: filterBarHairline.bottomAnchor),
             paneSeparator.bottomAnchor.constraint(equalTo: footerView.topAnchor),
-            paneSeparator.widthAnchor.constraint(equalToConstant: 1),
+            paneSeparator.widthAnchor.constraint(equalToConstant: PreviewLayout.dividerHitWidth),
 
-            previewPane.topAnchor.constraint(equalTo: view.topAnchor),
+            previewPane.topAnchor.constraint(equalTo: filterBarHairline.bottomAnchor),
             previewPane.leadingAnchor.constraint(equalTo: paneSeparator.trailingAnchor),
             previewPane.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             previewPane.bottomAnchor.constraint(equalTo: footerView.topAnchor),
-            previewPane.widthAnchor.constraint(equalToConstant: PreviewLayout.previewPaneWidth),
 
             footerView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             footerView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             footerView.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -PreviewFooterView.bottomInset),
 
-            emptyStateView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            emptyStateView.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: -10)
+            emptyStateView.centerXAnchor.constraint(equalTo: tableScrollView.centerXAnchor),
+            emptyStateView.centerYAnchor.constraint(equalTo: tableScrollView.centerYAnchor)
         ])
+
+        let widthConstraint = previewPane.widthAnchor.constraint(equalToConstant: PreviewLayout.previewPaneWidth)
+        widthConstraint.isActive = true
+        previewPaneWidthConstraint = widthConstraint
+        previewPaneWidth = PreviewLayout.previewPaneWidth
 
         applySettings(reloadColumns: true)
         switchViewMode(PreviewSettings.viewMode)
@@ -907,6 +902,15 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
 
     override func viewDidLayout() {
         super.viewDidLayout()
+        let panelWidth = view.bounds.width
+        if panelWidth > 0, abs(panelWidth - lastLaidOutPanelWidth) > 0.5 {
+            lastLaidOutPanelWidth = panelWidth
+            if isDraggingDivider {
+                setPreviewPaneWidth(previewPaneWidth, persist: false)
+            } else {
+                applyStoredPreviewPaneWidth()
+            }
+        }
         syncTableScrollerInsets()
         syncTableDocumentFrame()
     }
@@ -1199,9 +1203,11 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         contentSearchRunner.cancel()
         contentSearchStatus = nil
         if filterModeControl.selectedSegment == 0 {
+            filterField.placeholderString = "Search files"
             restoreNameListing()
             applyActiveFilterQuery()
         } else {
+            filterField.placeholderString = "Search inside files"
             isShowingContentSearchResults = false
             applyActiveFilterQuery()
         }
@@ -1944,6 +1950,53 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     }
 }
 
+private final class PaneDividerView: NSView {
+    var onDragBegan: ((CGFloat) -> Void)?
+    var onDragMoved: ((CGFloat) -> Void)?
+    var onDragEnded: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.splitter)
+        setAccessibilityLabel("Resize preview")
+        setAccessibilityHelp("Drag to make the preview wider or narrower")
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .resizeLeftRight)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        PreviewTheme.listBackground.setFill()
+        bounds.fill()
+        PreviewTheme.hairlineColor.setFill()
+        let x = bounds.midX - 0.5
+        NSRect(x: x, y: bounds.minY, width: 1, height: bounds.height).fill()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onDragBegan?(event.locationInWindow.x)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        onDragMoved?(event.locationInWindow.x)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        onDragEnded?()
+    }
+}
+
 private final class PreviewRootView: NSView {
     var onEffectiveAppearanceChanged: (() -> Void)?
     var onKeyDown: ((NSEvent) -> Bool)?
@@ -1985,11 +2038,11 @@ private final class EmptyStateView: NSView {
         super.init(frame: frameRect)
         iconView.translatesAutoresizingMaskIntoConstraints = false
         iconView.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
-        iconView.contentTintColor = .tertiaryLabelColor
+        iconView.contentTintColor = PreviewTheme.brandAccent
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
-        titleLabel.textColor = .secondaryLabelColor
+        titleLabel.font = .systemFont(ofSize: 16, weight: .semibold)
+        titleLabel.textColor = .labelColor
         titleLabel.alignment = .center
 
         messageLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -2016,9 +2069,9 @@ private final class EmptyStateView: NSView {
         NSLayoutConstraint.activate([
             iconView.topAnchor.constraint(equalTo: topAnchor),
             iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
-            iconView.widthAnchor.constraint(equalToConstant: 40),
-            iconView.heightAnchor.constraint(equalToConstant: 40),
-            titleLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 10),
+            iconView.widthAnchor.constraint(equalToConstant: 44),
+            iconView.heightAnchor.constraint(equalToConstant: 44),
+            titleLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 12),
             titleLabel.centerXAnchor.constraint(equalTo: centerXAnchor),
             messageLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 4),
             messageLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),

@@ -1,9 +1,12 @@
 import AppKit
 import AVFoundation
 import AVKit
+import CoreImage
+import CoreText
 import ImageIO
 import ObjectiveC
 import PDFKit
+import QuickLookThumbnailing
 import QuickLookUI
 import UniformTypeIdentifiers
 import WebKit
@@ -31,9 +34,14 @@ final class FilePreviewPaneView: NSView {
     private let imageInspector = ImageInspectorView()
     private var separatorToSubtitle: NSLayoutConstraint?
     private var separatorToTitle: NSLayoutConstraint?
+    private var contentTopToSeparator: NSLayoutConstraint?
+    private var contentTopToPane: NSLayoutConstraint?
 
     private var qlPreviewView: QLPreviewView?
+    private var thumbnailToken = UUID()
+    private var posterToken = UUID()
     private let playerView = PreviewPlayerView()
+    private let videoPlayerView = PreviewVideoPlayerView()
     private var playerStatusObservation: NSKeyValueObservation?
     private var playerFileURL: URL?
     private var playerFileIsSecurityScoped = false
@@ -47,9 +55,10 @@ final class FilePreviewPaneView: NSView {
     private let formattedWebView = FormattedPreviewWebView(frame: .zero)
     private let pdfStripContainer = NSView()
     private let pdfThumbnailScrollView = NSScrollView()
-    private let pdfThumbnailView = PDFThumbnailView()
-    private let pdfScrollView = NSScrollView()
-    private let pdfView = PDFView()
+    private let pdfThumbnailStrip = PDFThumbnailStripView()
+    private let pdfPageScrollView = NSScrollView()
+    private let pdfPageStack = PDFPageStackView()
+    private var pdfThumbnailHeight: NSLayoutConstraint?
     private let imageScrollView = NSScrollView()
     private let imagePreviewView = NSImageView()
     private let svgImageView = NSImageView()
@@ -123,14 +132,16 @@ final class FilePreviewPaneView: NSView {
         copyButton.isHidden = true
         encodingPopup.isHidden = true
         setDocumentChrome(hidden: false)
+        setEmptyInspectChrome(false)
 
         guard let item else {
             fileIconView.image = nil
-            showPlaceholder(message: "Click a file in the list to inspect it here.")
+            showPlaceholder(message: "Select a file in the list to preview it here.")
             return
         }
 
         fileIconView.image = FileIconCache.shared.icon(for: item)
+        fileIconView.contentTintColor = nil
         titleLabel.stringValue = item.name
         subtitleLabel.stringValue = item.isDirectory ? "Directory" : (item.isBrowsableArchive ? "Archive" : item.kind)
         setSubtitleVisible(true)
@@ -199,6 +210,7 @@ final class FilePreviewPaneView: NSView {
            Self.canOfferSystemPreview(for: item.url) {
             previewWhenCloudReady(for: item) { [weak self] in
                 guard let self else { return }
+                if Self.isFontFile(named: item.name), self.showFontPreview(for: item.url) { return }
                 if self.showQuickLookPreview(for: item.url) { return }
                 self.showHexPreview(for: item, data: nil)
             }
@@ -207,11 +219,6 @@ final class FilePreviewPaneView: NSView {
 
         if InlineFilePreviewLoader.isTextPreviewable(item.url) {
             previewWhenCloudReady(for: item) { [weak self] in self?.showDiskTextPreview(for: item) }
-            return
-        }
-
-        if BinaryHexPreview.prefersHexPreview(fileName: item.name) {
-            showHexPreview(for: item, data: nil)
             return
         }
 
@@ -246,12 +253,14 @@ final class FilePreviewPaneView: NSView {
             previewWhenCloudReady(for: item) { [weak self] in
                 guard let self else { return }
                 if self.showQuickLookPreview(for: item.url) { return }
-                self.showHexPreview(for: item, data: nil)
+                self.showDiskFallbackPreview(for: item)
             }
             return
         }
 
-        showHexPreview(for: item, data: nil)
+        previewWhenCloudReady(for: item) { [weak self] in
+            self?.showDiskFallbackPreview(for: item)
+        }
     }
 
     func showDiff(between left: FileItem, and right: FileItem) {
@@ -264,6 +273,7 @@ final class FilePreviewPaneView: NSView {
         copyButton.isHidden = true
         encodingPopup.isHidden = true
         setDocumentChrome(hidden: false)
+        setEmptyInspectChrome(false)
         setSubtitleVisible(true)
 
         fileIconView.image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: nil)
@@ -687,6 +697,30 @@ final class FilePreviewPaneView: NSView {
         )
     }
 
+    private func showDiskFallbackPreview(for item: FileItem) {
+        let token = UUID()
+        archiveLoadToken = token
+        let url = item.url
+        let itemID = item.id
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let previewData = InlineFilePreviewLoader.readPreviewData(from: url)
+            DispatchQueue.main.async {
+                guard let self, self.archiveLoadToken == token, self.currentItem?.id == itemID else { return }
+                if let previewData, InlineFilePreviewLoader.looksLikeText(previewData.bytes),
+                   let chunks = InlineFilePreviewLoader.progressiveChunks(
+                    from: previewData.bytes,
+                    fileLargerThanCap: previewData.fileExceedsCap
+                   ) {
+                    self.hexPreviewActive = false
+                    self.currentSourceText = chunks.initial
+                    self.showRichOrPlainText(chunks.initial, for: item)
+                    return
+                }
+                self.showHexPreview(for: item, data: previewData?.bytes)
+            }
+        }
+    }
+
     private func showDiskTextPreview(for item: FileItem) {
         let token = UUID()
         archiveLoadToken = token
@@ -785,14 +819,11 @@ final class FilePreviewPaneView: NSView {
                         self.cachedOfficePreviewURL = tempURL
                         if Self.canOfferSystemPreview(for: tempURL) {
                             self.configureOfficeModeControl()
-                            self.officeDisplayMode = .quickLook
-                            self.modeControl.selectedSegment = OfficePreviewDisplayMode.quickLook.rawValue
-                            self.applyOfficeDisplayMode()
-                            return
                         }
                     }
 
                     self.officeDisplayMode = .extracted
+                    self.modeControl.selectedSegment = OfficePreviewDisplayMode.extracted.rawValue
                     self.showOfficeExtractedPreview(preview)
                 }
                 return
@@ -913,7 +944,16 @@ final class FilePreviewPaneView: NSView {
             cleanupExtractedTempFile()
         }
 
-        if InlineFilePreviewLoader.isTextPreviewable(fileName: item.name) {
+        if Self.isPDFFile(named: item.name),
+           let tempURL = ArchiveContentLoader.writeEntryDataToTempFile(data, filename: item.name) {
+            extractedTempURL = tempURL
+            if showPDFKitPreview(for: tempURL) { return }
+            if showQuickLookPreview(for: tempURL) { return }
+            cleanupExtractedTempFile()
+        }
+
+        if InlineFilePreviewLoader.isTextPreviewable(fileName: item.name)
+            || InlineFilePreviewLoader.looksLikeText(data) {
             let exceedsCap = data.count > InlineFilePreviewLoader.maxPreviewBytes
             let capped = exceedsCap ? Data(data.prefix(InlineFilePreviewLoader.maxPreviewBytes)) : data
             if let chunks = InlineFilePreviewLoader.progressiveChunks(from: capped, fileLargerThanCap: exceedsCap) {
@@ -932,7 +972,7 @@ final class FilePreviewPaneView: NSView {
             }
         }
 
-        if BinaryHexPreview.prefersHexPreview(fileName: item.name) || !data.isEmpty {
+        if BinaryHexPreview.prefersHexPreview(fileName: item.name) {
             showHexPreview(for: item, data: data)
             return
         }
@@ -953,7 +993,7 @@ final class FilePreviewPaneView: NSView {
             cleanupExtractedTempFile()
         }
 
-        showArchivePreviewFailure(for: item)
+        showHexPreview(for: item, data: data)
     }
 
     private func showArchivePreviewFailure(for item: FileItem) {
@@ -994,14 +1034,53 @@ final class FilePreviewPaneView: NSView {
             || type.conforms(to: .audiovisualContent)
     }
 
+    private static func isVideoFile(named name: String) -> Bool {
+        let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
+        if ["mp3", "m4a", "aac", "wav", "aiff", "aif", "caf", "flac"].contains(ext) { return false }
+        guard let type = UTType(filenameExtension: ext) else {
+            return ["mp4", "m4v", "mov", "qt", "avi", "mpg", "mpeg", "mpe", "3gp", "3g2"].contains(ext)
+        }
+        return type.conforms(to: .movie) || type.conforms(to: .video)
+    }
+
+    private static func isFontFile(named name: String) -> Bool {
+        let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
+        return ["ttf", "otf", "ttc", "woff", "woff2"].contains(ext)
+    }
+
+    private static func importedDocumentText(at url: URL) -> NSAttributedString? {
+        let ext = url.pathExtension.lowercased()
+        let type: NSAttributedString.DocumentType?
+        switch ext {
+        case "doc": type = .docFormat
+        case "docx": type = .officeOpenXML
+        case "odt": type = .openDocument
+        case "rtf", "rtfd": type = .rtf
+        default: type = nil
+        }
+        var options: [NSAttributedString.DocumentReadingOptionKey: Any] = [:]
+        if let type {
+            options[.documentType] = type
+        }
+        return try? NSAttributedString(url: url, options: options, documentAttributes: nil)
+    }
+
     func isHandlingMediaInteraction(for responder: NSResponder?) -> Bool {
-        guard !playerView.isHidden, let view = responder as? NSView else { return false }
-        return view === playerView || view.isDescendant(of: playerView)
+        guard let view = responder as? NSView else { return false }
+        if !playerView.isHidden, view === playerView || view.isDescendant(of: playerView) {
+            return true
+        }
+        return !videoPlayerView.isHidden && (view === videoPlayerView || view.isDescendant(of: videoPlayerView))
     }
 
     private func showMediaPlayer(url: URL) {
         hideAllContentViews()
         setDocumentChrome(hidden: false)
+
+        if Self.isVideoFile(named: url.lastPathComponent) {
+            showVideoPlayer(url: url)
+            return
+        }
 
         let scoped = url.startAccessingSecurityScopedResource()
         playerFileURL = url
@@ -1033,11 +1112,29 @@ final class FilePreviewPaneView: NSView {
         player.play()
     }
 
+    private func showVideoPlayer(url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        playerFileURL = url
+        playerFileIsSecurityScoped = scoped
+
+        let token = UUID()
+        mediaToken = token
+        videoPlayerView.isHidden = false
+        layoutSubtreeIfNeeded()
+        videoPlayerView.load(url: url) { [weak self] failed in
+            guard let self, self.mediaToken == token, failed else { return }
+            self.stopMediaPlayer()
+            self.showVideoPoster(for: url)
+        }
+        window?.makeFirstResponder(videoPlayerView)
+    }
+
     private func stopMediaPlayer() {
         mediaToken = nil
         playerStatusObservation = nil
         playerView.player?.pause()
         playerView.player = nil
+        videoPlayerView.stop()
         if playerFileIsSecurityScoped, let playerFileURL {
             playerFileURL.stopAccessingSecurityScopedResource()
         }
@@ -1046,6 +1143,13 @@ final class FilePreviewPaneView: NSView {
     }
 
     private func showLegacyOfficeFile(_ item: FileItem) {
+        if let attributed = Self.importedDocumentText(at: item.url),
+           RichTextPreviewRenderer.hasVisibleText(attributed) {
+            currentSourceText = attributed.string
+            installRenderedText(attributed)
+            updateCopyButtonVisibility()
+            return
+        }
         if showQuickLookPreview(for: item.url) {
             currentSourceText = nil
             updateCopyButtonVisibility()
@@ -1084,16 +1188,12 @@ final class FilePreviewPaneView: NSView {
                 self.officePreviewActive = true
                 self.currentSourceText = preview?.attributedText.string
 
-                if systemPreview, preview != nil {
-                    self.configureOfficeModeControl()
-                    self.officeDisplayMode = .quickLook
-                    self.modeControl.selectedSegment = OfficePreviewDisplayMode.quickLook.rawValue
-                    self.applyOfficeDisplayMode()
-                    return
-                }
-
                 if let preview {
+                    if systemPreview {
+                        self.configureOfficeModeControl()
+                    }
                     self.officeDisplayMode = .extracted
+                    self.modeControl.selectedSegment = OfficePreviewDisplayMode.extracted.rawValue
                     self.showOfficeExtractedPreview(preview)
                     return
                 }
@@ -1246,13 +1346,19 @@ final class FilePreviewPaneView: NSView {
         setSubtitleVisible(true)
         subtitleLabel.stringValue = document.pageCount == 1 ? "1 page" : "\(document.pageCount) pages"
         pdfStripContainer.isHidden = false
-        pdfView.document = document
-        pdfView.autoScales = true
-        pdfView.displayMode = .singlePageContinuous
-        pdfView.displayDirection = .vertical
-        pdfThumbnailView.pdfView = pdfView
-        pdfThumbnailView.thumbnailSize = NSSize(width: 56, height: 72)
-        pdfThumbnailView.layout()
+        let showsThumbnails = document.pageCount > 1
+        pdfThumbnailScrollView.isHidden = !showsThumbnails
+        pdfThumbnailHeight?.constant = showsThumbnails ? 88 : 0
+        pdfPageStack.show(document: document, width: pdfPreviewWidth())
+        if showsThumbnails {
+            pdfThumbnailStrip.show(document: document)
+        } else {
+            pdfThumbnailStrip.clear()
+        }
+        layoutSubtreeIfNeeded()
+        layoutPDFPreview()
+        pdfPageScrollView.contentView.scroll(to: .zero)
+        pdfPageScrollView.reflectScrolledClipView(pdfPageScrollView.contentView)
         return true
     }
 
@@ -1581,6 +1687,11 @@ final class FilePreviewPaneView: NSView {
             showSourceText(source)
 
         case .markdown:
+            if let attributed = RichTextPreviewRenderer.renderedMarkdown(source, baseURL: baseURL),
+               RichTextPreviewRenderer.hasVisibleText(attributed) {
+                installRenderedText(attributed)
+                return
+            }
             if !formattedWebFailed, showFormattedWebPreview(
                 html: FormattedPreviewHTML.htmlDocument(fromMarkdown: source)
                     ?? FormattedPreviewHTML.wrapHTMLBody("<pre>\(source)</pre>"),
@@ -1588,11 +1699,7 @@ final class FilePreviewPaneView: NSView {
             ) {
                 return
             }
-            if let attributed = RichTextPreviewRenderer.renderedMarkdown(source, baseURL: baseURL) {
-                installRenderedText(attributed)
-            } else {
-                showSourceText(source)
-            }
+            showSourceText(source)
 
         case .html:
             if !formattedWebFailed, showFormattedWebPreview(
@@ -1608,15 +1715,16 @@ final class FilePreviewPaneView: NSView {
         }
     }
 
-  @discardableResult
+    @discardableResult
     private func showFormattedWebPreview(html: String, baseURL: URL) -> Bool {
         guard !html.isEmpty else { return false }
-        hideAllContentViews()
-        setDocumentChrome(hidden: false)
-        setSubtitleVisible(false)
-        formattedWebView.reset()
-        formattedWebView.isHidden = false
-        formattedWebView.load(html: html, baseURL: baseURL)
+        // WKWebView stays blank inside Quick Look’s remote surface. Render the
+        // formatted document to attributed text, which composites as an image.
+        guard let attributed = RichTextPreviewRenderer.renderedHTML(html, baseURL: baseURL),
+              RichTextPreviewRenderer.hasVisibleText(attributed) else {
+            return false
+        }
+        installRenderedText(attributed)
         return true
     }
 
@@ -1654,7 +1762,9 @@ final class FilePreviewPaneView: NSView {
     }
 
     func refreshAppearance() {
-        PreviewTheme.refreshSurfaceBackground(on: self)
+        PreviewTheme.refreshInspectBackground(on: self)
+        pdfPageScrollView.backgroundColor = PreviewTheme.inspectBackground
+        PreviewTheme.applyHairline(topSeparator)
         sourceScrollView.backgroundColor = PreviewTheme.sourceEditorBackground
         sourceCanvas.backgroundColor = PreviewTheme.sourceEditorBackground
         sourceTextView.backgroundColor = PreviewTheme.sourceEditorBackground
@@ -1704,7 +1814,7 @@ final class FilePreviewPaneView: NSView {
         _ = PreviewFirstMouse.enable
         wantsLayer = true
         layer?.masksToBounds = true
-        PreviewTheme.applySurfaceBackground(to: self)
+        PreviewTheme.applyInspectBackground(to: self)
 
         fileIconView.translatesAutoresizingMaskIntoConstraints = false
         fileIconView.imageScaling = .scaleProportionallyUpOrDown
@@ -1758,8 +1868,8 @@ final class FilePreviewPaneView: NSView {
         encodingPopup.isHidden = true
         encodingPopup.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        topSeparator.boxType = .separator
         topSeparator.translatesAutoresizingMaskIntoConstraints = false
+        PreviewTheme.applyHairline(topSeparator)
 
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
         contentContainer.wantsLayer = true
@@ -1827,26 +1937,26 @@ final class FilePreviewPaneView: NSView {
         separatorToSubtitle?.isActive = true
 
         NSLayoutConstraint.activate([
-            fileIconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            fileIconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             fileIconView.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-            fileIconView.widthAnchor.constraint(equalToConstant: 16),
-            fileIconView.heightAnchor.constraint(equalToConstant: 16),
+            fileIconView.widthAnchor.constraint(equalToConstant: 22),
+            fileIconView.heightAnchor.constraint(equalToConstant: 22),
 
             titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 12),
-            titleLabel.leadingAnchor.constraint(equalTo: fileIconView.trailingAnchor, constant: 6),
+            titleLabel.leadingAnchor.constraint(equalTo: fileIconView.trailingAnchor, constant: 8),
             titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: headerControls.leadingAnchor, constant: -8),
 
             headerControls.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-            headerControls.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            headerControls.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
 
-            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 1),
             subtitleLabel.leadingAnchor.constraint(equalTo: titleLabel.leadingAnchor),
             subtitleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
 
             topSeparator.leadingAnchor.constraint(equalTo: leadingAnchor),
             topSeparator.trailingAnchor.constraint(equalTo: trailingAnchor),
+            topSeparator.heightAnchor.constraint(equalToConstant: 1),
 
-            contentContainer.topAnchor.constraint(equalTo: topSeparator.bottomAnchor),
             contentContainer.leadingAnchor.constraint(equalTo: leadingAnchor),
             contentContainer.trailingAnchor.constraint(equalTo: trailingAnchor),
             contentContainer.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -1920,7 +2030,21 @@ final class FilePreviewPaneView: NSView {
             playerView.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor)
         ])
 
-        showPlaceholder(message: "Click a file in the list to inspect it here.")
+        videoPlayerView.translatesAutoresizingMaskIntoConstraints = false
+        videoPlayerView.isHidden = true
+        contentContainer.addSubview(videoPlayerView)
+        NSLayoutConstraint.activate([
+            videoPlayerView.topAnchor.constraint(equalTo: contentContainer.topAnchor),
+            videoPlayerView.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            videoPlayerView.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            videoPlayerView.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor)
+        ])
+
+        contentTopToSeparator = contentContainer.topAnchor.constraint(equalTo: topSeparator.bottomAnchor)
+        contentTopToPane = contentContainer.topAnchor.constraint(equalTo: topAnchor)
+        contentTopToSeparator?.isActive = true
+
+        showPlaceholder(message: "Select a file in the list to preview it here.")
     }
 
     private func configureSourceTextScroll(_ scrollView: NSScrollView, textView: PreviewTextView) {
@@ -1969,31 +2093,50 @@ final class FilePreviewPaneView: NSView {
         pdfThumbnailScrollView.autohidesScrollers = true
         pdfThumbnailScrollView.borderType = .noBorder
         pdfThumbnailScrollView.drawsBackground = false
-        pdfThumbnailView.backgroundColor = .clear
+        pdfThumbnailScrollView.documentView = pdfThumbnailStrip
+        pdfThumbnailStrip.onSelectPage = { [weak self] index in
+            self?.pdfPageStack.scrollToPage(index, in: self?.pdfPageScrollView)
+        }
 
-        pdfScrollView.translatesAutoresizingMaskIntoConstraints = false
-        pdfScrollView.hasVerticalScroller = true
-        pdfScrollView.hasHorizontalScroller = false
-        pdfScrollView.autohidesScrollers = true
-        pdfScrollView.borderType = .noBorder
-        pdfScrollView.drawsBackground = false
-        pdfScrollView.documentView = pdfView
+        // Quick Look composites NSImageView contents. PDFView draws through
+        // PDFPageLayer, which stays blank in the remote preview surface.
+        pdfPageScrollView.translatesAutoresizingMaskIntoConstraints = false
+        pdfPageScrollView.hasVerticalScroller = true
+        pdfPageScrollView.hasHorizontalScroller = false
+        pdfPageScrollView.autohidesScrollers = true
+        pdfPageScrollView.borderType = .noBorder
+        pdfPageScrollView.drawsBackground = true
+        pdfPageScrollView.backgroundColor = PreviewTheme.inspectBackground
+        pdfPageScrollView.documentView = pdfPageStack
 
         pdfStripContainer.addSubview(pdfThumbnailScrollView)
-        pdfStripContainer.addSubview(pdfScrollView)
-        pdfThumbnailScrollView.documentView = pdfThumbnailView
+        pdfStripContainer.addSubview(pdfPageScrollView)
 
+        let thumbnailHeight = pdfThumbnailScrollView.heightAnchor.constraint(equalToConstant: 0)
+        pdfThumbnailHeight = thumbnailHeight
         NSLayoutConstraint.activate([
             pdfThumbnailScrollView.topAnchor.constraint(equalTo: pdfStripContainer.topAnchor),
             pdfThumbnailScrollView.leadingAnchor.constraint(equalTo: pdfStripContainer.leadingAnchor),
             pdfThumbnailScrollView.trailingAnchor.constraint(equalTo: pdfStripContainer.trailingAnchor),
-            pdfThumbnailScrollView.heightAnchor.constraint(equalToConstant: 88),
+            thumbnailHeight,
 
-            pdfScrollView.topAnchor.constraint(equalTo: pdfThumbnailScrollView.bottomAnchor),
-            pdfScrollView.leadingAnchor.constraint(equalTo: pdfStripContainer.leadingAnchor),
-            pdfScrollView.trailingAnchor.constraint(equalTo: pdfStripContainer.trailingAnchor),
-            pdfScrollView.bottomAnchor.constraint(equalTo: pdfStripContainer.bottomAnchor)
+            pdfPageScrollView.topAnchor.constraint(equalTo: pdfThumbnailScrollView.bottomAnchor),
+            pdfPageScrollView.leadingAnchor.constraint(equalTo: pdfStripContainer.leadingAnchor),
+            pdfPageScrollView.trailingAnchor.constraint(equalTo: pdfStripContainer.trailingAnchor),
+            pdfPageScrollView.bottomAnchor.constraint(equalTo: pdfStripContainer.bottomAnchor)
         ])
+    }
+
+    private func pdfPreviewWidth() -> CGFloat {
+        max(pdfPageScrollView.contentSize.width, pdfPageScrollView.bounds.width, pdfStripContainer.bounds.width, 1)
+    }
+
+    private func layoutPDFPreview() {
+        guard !pdfStripContainer.isHidden, pdfPageStack.hasDocument else { return }
+        pdfPageStack.relayout(width: pdfPreviewWidth())
+        if !pdfThumbnailScrollView.isHidden {
+            pdfThumbnailStrip.layoutStrip(height: max(pdfThumbnailScrollView.contentSize.height, 88))
+        }
     }
 
     private func configureRenderedTextScroll(_ scrollView: NSScrollView, textView: NSTextView) {
@@ -2080,12 +2223,132 @@ final class FilePreviewPaneView: NSView {
 
     @discardableResult
     private func showQuickLookPreview(for url: URL) -> Bool {
-        guard let qlPreviewView, Self.canOfferSystemPreview(for: url) else { return false }
+        guard Self.canOfferSystemPreview(for: url) else { return false }
         hideAllContentViews()
-        qlPreviewView.isHidden = false
-        qlPreviewView.previewItem = url as NSURL
-        qlPreviewView.refreshPreviewItem()
+        setDocumentChrome(hidden: false)
+        let token = UUID()
+        thumbnailToken = token
+        placeholderView.configure(
+            icon: NSWorkspace.shared.icon(forFile: url.path),
+            title: url.lastPathComponent,
+            message: "Loading preview…"
+        )
+        placeholderView.isHidden = false
+
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        let side = max(contentContainer.bounds.width, contentContainer.bounds.height, 640)
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: side, height: side),
+            scale: scale,
+            representationTypes: .all
+        )
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] representation, _ in
+            DispatchQueue.main.async {
+                guard let self, self.thumbnailToken == token else { return }
+                guard let image = representation?.nsImage, image.size.width > 1, image.size.height > 1 else {
+                    self.finishQuickLookFallback()
+                    return
+                }
+                // Sandboxed Quick Look often returns the file icon instead of page content.
+                let ratio = image.size.width / max(image.size.height, 1)
+                if self.officePreviewActive, ratio > 0.82, ratio < 1.22 {
+                    self.finishQuickLookFallback()
+                    return
+                }
+                self.placeholderView.isHidden = true
+                self.svgImageView.image = image
+                self.svgImageView.isHidden = false
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            guard let self, self.thumbnailToken == token, self.svgImageView.isHidden else { return }
+            self.finishQuickLookFallback()
+        }
         return true
+    }
+
+    private func finishQuickLookFallback() {
+        if officePreviewActive, let preview = cachedOfficePreview {
+            officeDisplayMode = .extracted
+            showOfficeExtractedPreview(preview)
+            modeControl.selectedSegment = OfficePreviewDisplayMode.extracted.rawValue
+            return
+        }
+        let icon = currentItem.map { FileIconCache.shared.icon(for: $0) }
+        placeholderView.configure(
+            icon: icon,
+            title: currentItem?.name ?? titleLabel.stringValue,
+            message: "This file could not be previewed. Double-click to open it in its default application."
+        )
+        placeholderView.isHidden = false
+    }
+
+    private func showFontPreview(for url: URL) -> Bool {
+        guard let descriptors = CTFontManagerCreateFontDescriptorsFromURL(url as CFURL) as? [CTFontDescriptor],
+              let descriptor = descriptors.first else { return false }
+        let font = CTFontCreateWithFontDescriptor(descriptor, 34, nil)
+        let family = CTFontCopyFamilyName(font) as String
+        let sample = "\(family)\nABCDEFGHIJKLMNOPQRSTUVWXYZ\nabcdefghijklmnopqrstuvwxyz\n0123456789"
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.labelColor
+        ]
+        let attributed = NSAttributedString(string: sample, attributes: attributes)
+        let textSize = attributed.boundingRect(
+            with: NSSize(width: 520, height: 400),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        ).integral.size
+        let imageSize = NSSize(width: max(textSize.width + 48, 280), height: max(textSize.height + 48, 180))
+        let image = NSImage(size: imageSize, flipped: false) { rect in
+            PreviewTheme.inspectBackground.setFill()
+            rect.fill()
+            attributed.draw(
+                with: rect.insetBy(dx: 24, dy: 24),
+                options: [.usesLineFragmentOrigin, .usesFontLeading]
+            )
+            return true
+        }
+        hideAllContentViews()
+        setDocumentChrome(hidden: false)
+        subtitleLabel.stringValue = family
+        setSubtitleVisible(true)
+        svgImageView.image = image
+        svgImageView.isHidden = false
+        return true
+    }
+
+    private func showVideoPoster(for url: URL) {
+        let token = UUID()
+        posterToken = token
+        placeholderView.configure(
+            icon: NSImage(systemSymbolName: "film", accessibilityDescription: nil),
+            title: url.lastPathComponent,
+            message: "Loading preview…"
+        )
+        placeholderView.isHidden = false
+
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 1280, height: 1280)
+        let time = CMTime(seconds: 0.05, preferredTimescale: 600)
+        generator.generateCGImageAsynchronously(for: time) { [weak self] image, _, _ in
+            DispatchQueue.main.async {
+                guard let self, self.posterToken == token else { return }
+                guard let image else {
+                    self.placeholderView.configure(
+                        icon: NSImage(systemSymbolName: "film", accessibilityDescription: nil),
+                        title: url.lastPathComponent,
+                        message: "This video could not be previewed."
+                    )
+                    return
+                }
+                self.placeholderView.isHidden = true
+                self.svgImageView.image = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+                self.svgImageView.isHidden = false
+            }
+        }
     }
 
     private func installRenderedText(_ attributed: NSAttributedString) {
@@ -2222,27 +2485,6 @@ final class FilePreviewPaneView: NSView {
         sourceTextView.textStorage?.setAttributedString(text)
         layoutSourceTextView()
         scheduleSourceCompositeCheck(text)
-        // #region agent log
-        let color = text.length > 0 ? text.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor : nil
-        let rgb = color?.usingColorSpace(.sRGB)
-        AgentDebugLog.write(
-            location: "FilePreviewPaneView.installSourceText",
-            message: "source text view installed",
-            hypothesisId: "H16",
-            data: [
-                "chars": text.length,
-                "frameW": sourceTextView.frame.width,
-                "frameH": sourceTextView.frame.height,
-                "clipW": sourceScrollView.contentSize.width,
-                "boundsW": sourceScrollView.bounds.width,
-                "hidden": sourceScrollView.isHidden,
-                "canvasFallback": sourceUsesCanvas,
-                "red": rgb?.redComponent ?? -1,
-                "green": rgb?.greenComponent ?? -1,
-                "blue": rgb?.blueComponent ?? -1
-            ]
-        )
-        // #endregion
     }
 
     private func scheduleSourceCompositeCheck(_ text: NSAttributedString) {
@@ -2304,6 +2546,9 @@ final class FilePreviewPaneView: NSView {
         if !renderedScrollView.isHidden {
             layoutRenderedTextView()
         }
+        if !pdfStripContainer.isHidden {
+            layoutPDFPreview()
+        }
         isLayingOutText = false
     }
 
@@ -2361,8 +2606,11 @@ final class FilePreviewPaneView: NSView {
     }
 
     private func hideAllContentViews() {
+        thumbnailToken = UUID()
+        posterToken = UUID()
         stopMediaPlayer()
         playerView.isHidden = true
+        videoPlayerView.isHidden = true
         sourceScrollView.isHidden = true
         renderedScrollView.isHidden = true
         formattedWebView.isHidden = true
@@ -2374,7 +2622,8 @@ final class FilePreviewPaneView: NSView {
         imageInspector.isHidden = true
         encodingPopup.isHidden = true
         diffPane.isHidden = true
-        pdfView.document = nil
+        pdfPageStack.clear()
+        pdfThumbnailStrip.clear()
     }
 
     private func showPlaceholder(message: String) {
@@ -2383,7 +2632,7 @@ final class FilePreviewPaneView: NSView {
         titleLabel.stringValue = "Inspect"
         subtitleLabel.stringValue = ""
         modeControl.isHidden = true
-        fileIconView.image = NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: nil)
+        setEmptyInspectChrome(true)
         placeholderView.configure(
             icon: NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: nil),
             title: "Nothing selected",
@@ -2393,8 +2642,24 @@ final class FilePreviewPaneView: NSView {
         placeholderView.isHidden = false
     }
 
+    private func setEmptyInspectChrome(_ empty: Bool) {
+        fileIconView.isHidden = empty
+        titleLabel.isHidden = empty
+        subtitleLabel.isHidden = empty || subtitleLabel.stringValue.isEmpty
+        topSeparator.isHidden = empty
+        if empty {
+            modeControl.isHidden = true
+            copyButton.isHidden = true
+            encodingPopup.isHidden = true
+            revealSecretsButton.isHidden = true
+        }
+        contentTopToSeparator?.isActive = !empty
+        contentTopToPane?.isActive = empty
+    }
+
     private func showPlaceholderMode() {
         setDocumentChrome(hidden: false)
+        setEmptyInspectChrome(false)
         modeControl.isHidden = true
         encodingPopup.isHidden = true
         hideAllContentViews()
@@ -2403,17 +2668,24 @@ final class FilePreviewPaneView: NSView {
 }
 
 private final class PreviewPlaceholderView: NSView {
+    private let iconWell = NSView()
     private let iconView = NSImageView()
     private let titleLabel = NSTextField(labelWithString: "")
     private let messageLabel = NSTextField(wrappingLabelWithString: "")
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        iconWell.translatesAutoresizingMaskIntoConstraints = false
+        iconWell.wantsLayer = true
+        iconWell.layer?.cornerRadius = 18
+        iconWell.layer?.backgroundColor = PreviewTheme.iconWellFill.cgColor
+
         iconView.translatesAutoresizingMaskIntoConstraints = false
         iconView.imageScaling = .scaleProportionallyDown
+        iconView.contentTintColor = PreviewTheme.brandAccent
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
         titleLabel.textColor = .labelColor
         titleLabel.backgroundColor = .clear
         titleLabel.alignment = .center
@@ -2421,32 +2693,44 @@ private final class PreviewPlaceholderView: NSView {
         titleLabel.lineBreakMode = .byTruncatingMiddle
 
         messageLabel.translatesAutoresizingMaskIntoConstraints = false
-        messageLabel.font = .systemFont(ofSize: 11)
+        messageLabel.font = .systemFont(ofSize: 12)
         messageLabel.textColor = .secondaryLabelColor
         messageLabel.backgroundColor = .clear
         messageLabel.alignment = .center
 
-        addSubview(iconView)
+        addSubview(iconWell)
+        iconWell.addSubview(iconView)
         addSubview(titleLabel)
         addSubview(messageLabel)
 
         NSLayoutConstraint.activate([
-            iconView.centerXAnchor.constraint(equalTo: centerXAnchor),
-            iconView.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -28),
-            iconView.widthAnchor.constraint(equalToConstant: 56),
-            iconView.heightAnchor.constraint(equalToConstant: 56),
+            iconWell.centerXAnchor.constraint(equalTo: centerXAnchor),
+            iconWell.centerYAnchor.constraint(equalTo: centerYAnchor, constant: -32),
+            iconWell.widthAnchor.constraint(equalToConstant: 72),
+            iconWell.heightAnchor.constraint(equalToConstant: 72),
 
-            titleLabel.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 10),
-            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            iconView.centerXAnchor.constraint(equalTo: iconWell.centerXAnchor),
+            iconView.centerYAnchor.constraint(equalTo: iconWell.centerYAnchor),
+            iconView.widthAnchor.constraint(equalToConstant: 30),
+            iconView.heightAnchor.constraint(equalToConstant: 30),
+
+            titleLabel.topAnchor.constraint(equalTo: iconWell.bottomAnchor, constant: 14),
+            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
+            titleLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -20),
 
             messageLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 6),
-            messageLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            messageLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16)
+            messageLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 28),
+            messageLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -28)
         ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        iconWell.layer?.backgroundColor = PreviewTheme.iconWellFill.cgColor
+        iconView.contentTintColor = PreviewTheme.brandAccent
+    }
 
     func configure(icon: NSImage?, title: String, message: String) {
         iconView.image = icon
@@ -2741,27 +3025,6 @@ private final class SourceCanvasView: NSImageView {
 
         self.image = image
         setFrameSize(size)
-
-        let color = text.length > 0 ? text.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor : nil
-        let rgb = color?.usingColorSpace(.sRGB)
-        // #region agent log
-        AgentDebugLog.write(
-            location: "SourceCanvasView.display",
-            message: "bitmap installed",
-            hypothesisId: "H16",
-            data: [
-                "chars": text.length,
-                "frameW": frame.width,
-                "frameH": frame.height,
-                "imageW": size.width,
-                "imageH": size.height,
-                "hasImage": self.image != nil,
-                "red": rgb?.redComponent ?? -1,
-                "green": rgb?.greenComponent ?? -1,
-                "blue": rgb?.blueComponent ?? -1
-            ]
-        )
-        // #endregion
     }
 }
 
@@ -2781,6 +3044,265 @@ private final class PreviewPlayerView: AVPlayerView {
     required init?(coder: NSCoder) { fatalError() }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+/// Quick Look composites image views, but not a live video layer. Frames are
+/// copied out of the player and shown as images so playback stays visible.
+private final class PreviewVideoPlayerView: NSView {
+    private let imageView = NSImageView()
+    private let playButton = NSButton()
+    private let slider = NSSlider()
+    private let volumeSlider = NSSlider()
+    private let timeLabel = NSTextField(labelWithString: "0:00 / 0:00")
+    private let controls = NSView()
+    private let imageContext = CIContext(options: [.cacheIntermediates: false])
+
+    private var player: AVPlayer?
+    private var videoOutput: AVPlayerItemVideoOutput?
+    private var statusObservation: NSKeyValueObservation?
+    private var timeObserver: Any?
+    private var frameTimer: Timer?
+    private var endObserver: NSObjectProtocol?
+    private var onFailure: ((Bool) -> Void)?
+    private var isScrubbing = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+
+        imageView.imageScaling = .scaleProportionallyUpOrDown
+        imageView.imageAlignment = .alignCenter
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+
+        controls.translatesAutoresizingMaskIntoConstraints = false
+        playButton.translatesAutoresizingMaskIntoConstraints = false
+        playButton.bezelStyle = .rounded
+        playButton.isBordered = false
+        playButton.image = NSImage(systemSymbolName: "pause.fill", accessibilityDescription: "Pause")
+        playButton.target = self
+        playButton.action = #selector(togglePlayback)
+        playButton.setAccessibilityLabel("Pause")
+
+        slider.translatesAutoresizingMaskIntoConstraints = false
+        slider.minValue = 0
+        slider.maxValue = 1
+        slider.target = self
+        slider.action = #selector(scrubberChanged)
+        slider.isContinuous = true
+
+        volumeSlider.translatesAutoresizingMaskIntoConstraints = false
+        volumeSlider.minValue = 0
+        volumeSlider.maxValue = 1
+        volumeSlider.doubleValue = 1
+        volumeSlider.isContinuous = true
+        volumeSlider.target = self
+        volumeSlider.action = #selector(volumeChanged)
+        volumeSlider.setAccessibilityLabel("Volume")
+
+        timeLabel.translatesAutoresizingMaskIntoConstraints = false
+        timeLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        timeLabel.textColor = .secondaryLabelColor
+        timeLabel.alignment = .right
+
+        addSubview(imageView)
+        addSubview(controls)
+        controls.addSubview(playButton)
+        controls.addSubview(slider)
+        controls.addSubview(timeLabel)
+        controls.addSubview(volumeSlider)
+
+        NSLayoutConstraint.activate([
+            imageView.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+            imageView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            imageView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            imageView.bottomAnchor.constraint(equalTo: controls.topAnchor, constant: -8),
+
+            controls.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            controls.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            controls.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            controls.heightAnchor.constraint(equalToConstant: 28),
+
+            playButton.leadingAnchor.constraint(equalTo: controls.leadingAnchor),
+            playButton.centerYAnchor.constraint(equalTo: controls.centerYAnchor),
+            playButton.widthAnchor.constraint(equalToConstant: 28),
+            playButton.heightAnchor.constraint(equalToConstant: 24),
+
+            volumeSlider.trailingAnchor.constraint(equalTo: controls.trailingAnchor),
+            volumeSlider.centerYAnchor.constraint(equalTo: controls.centerYAnchor),
+            volumeSlider.widthAnchor.constraint(equalToConstant: 64),
+
+            timeLabel.trailingAnchor.constraint(equalTo: volumeSlider.leadingAnchor, constant: -8),
+            timeLabel.centerYAnchor.constraint(equalTo: controls.centerYAnchor),
+            timeLabel.widthAnchor.constraint(equalToConstant: 92),
+
+            slider.leadingAnchor.constraint(equalTo: playButton.trailingAnchor, constant: 8),
+            slider.trailingAnchor.constraint(equalTo: timeLabel.leadingAnchor, constant: -8),
+            slider.centerYAnchor.constraint(equalTo: controls.centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func load(url: URL, onFailure: @escaping (Bool) -> Void) {
+        stop()
+        self.onFailure = onFailure
+        let item = AVPlayerItem(url: url)
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        item.add(output)
+        videoOutput = output
+
+        let player = AVPlayer(playerItem: item)
+        player.preventsDisplaySleepDuringVideoPlayback = true
+        self.player = player
+
+        statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if item.status == .failed {
+                    self.onFailure?(true)
+                } else if item.status == .readyToPlay {
+                    self.updateTimeLabel()
+                    self.captureFrame()
+                }
+            }
+        }
+
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateTimeLabel()
+        }
+
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updatePlayButton(isPlaying: false)
+            self?.updateTimeLabel()
+            self?.captureFrame()
+        }
+
+        player.volume = Float(volumeSlider.doubleValue)
+        player.play()
+        updatePlayButton(isPlaying: true)
+        startFrameTimer()
+    }
+
+    func stop() {
+        frameTimer?.invalidate()
+        frameTimer = nil
+        if let timeObserver, let player {
+            player.removeTimeObserver(timeObserver)
+        }
+        timeObserver = nil
+        statusObservation = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = nil
+        player?.pause()
+        player = nil
+        videoOutput = nil
+        imageView.image = nil
+        onFailure = nil
+        isScrubbing = false
+        slider.doubleValue = 0
+        timeLabel.stringValue = "0:00 / 0:00"
+        updatePlayButton(isPlaying: false)
+    }
+
+    private func startFrameTimer() {
+        frameTimer?.invalidate()
+        let timer = Timer(timeInterval: 1.0 / 24.0, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.captureFrame()
+            if let player = self.player {
+                self.updatePlayButton(isPlaying: player.rate > 0)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        frameTimer = timer
+    }
+
+    private func captureFrame() {
+        guard let player, let output = videoOutput else { return }
+        let time = player.currentTime()
+        let needsFrame = imageView.image == nil || player.rate == 0 || output.hasNewPixelBuffer(forItemTime: time)
+        guard needsFrame,
+              let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) else { return }
+        let ciImage = CIImage(cvPixelBuffer: buffer)
+        guard let cgImage = imageContext.createCGImage(ciImage, from: ciImage.extent) else { return }
+        imageView.image = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+
+    private func updateTimeLabel() {
+        guard let player, let item = player.currentItem else { return }
+        let current = player.currentTime().seconds
+        let duration = item.duration.seconds
+        if !isScrubbing, duration.isFinite, duration > 0, current.isFinite {
+            slider.doubleValue = min(max(current / duration, 0), 1)
+        }
+        timeLabel.stringValue = "\(formatTime(current)) / \(formatTime(duration))"
+        updatePlayButton(isPlaying: player.rate > 0)
+        if duration.isFinite, duration > 0, current.isFinite, current >= duration - 0.05, player.rate == 0 {
+            updatePlayButton(isPlaying: false)
+        }
+    }
+
+    private func formatTime(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
+        let total = Int(seconds.rounded(.down))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private func updatePlayButton(isPlaying: Bool) {
+        let symbol = isPlaying ? "pause.fill" : "play.fill"
+        playButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: isPlaying ? "Pause" : "Play")
+        playButton.setAccessibilityLabel(isPlaying ? "Pause" : "Play")
+    }
+
+    @objc private func volumeChanged() {
+        player?.volume = Float(volumeSlider.doubleValue)
+    }
+
+    @objc private func togglePlayback() {
+        guard let player else { return }
+        if player.rate > 0 {
+            player.pause()
+            updatePlayButton(isPlaying: false)
+        } else {
+            if let item = player.currentItem,
+               item.duration.seconds.isFinite,
+               player.currentTime().seconds >= item.duration.seconds - 0.05 {
+                player.seek(to: .zero)
+            }
+            player.play()
+            updatePlayButton(isPlaying: true)
+        }
+    }
+
+    @objc private func scrubberChanged() {
+        guard let player, let item = player.currentItem else { return }
+        let duration = item.duration.seconds
+        guard duration.isFinite, duration > 0 else { return }
+        isScrubbing = true
+        let target = CMTime(seconds: slider.doubleValue * duration, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.isScrubbing = false
+                self?.captureFrame()
+                self?.updateTimeLabel()
+            }
+        }
+    }
 }
 
 /// TextKit 2 plus a layer-backed ancestor draws the background and skips glyphs,
@@ -2811,7 +3333,6 @@ private final class PreviewTextView: NSTextView {
 
     override var wantsUpdateLayer: Bool { false }
 
-    private var drawLogCount = 0
     private(set) var lastDrawGlyphCount = 0
     private(set) var drawPasses = 0
 
@@ -2840,43 +3361,6 @@ private final class PreviewTextView: NSTextView {
         let glyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
         lastDrawGlyphCount = glyphRange.length
         drawPasses += 1
-        if drawLogCount < 4 {
-            drawLogCount += 1
-            let color = (textStorage?.length ?? 0) > 0
-                ? textStorage?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
-                : nil
-            let rgb = color?.usingColorSpace(.sRGB)
-            // #region agent log
-            AgentDebugLog.write(
-                location: "PreviewTextView.draw",
-                message: "draw called",
-                hypothesisId: "H1",
-                data: [
-                    "glyphs": glyphRange.length,
-                    "chars": textStorage?.length ?? 0,
-                    "dirtyW": dirtyRect.width,
-                    "dirtyH": dirtyRect.height,
-                    "frameW": frame.width,
-                    "frameH": frame.height,
-                    "containerW": textContainer.containerSize.width,
-                    "textKit2": textLayoutManager != nil,
-                    "red": rgb?.redComponent ?? -1,
-                    "green": rgb?.greenComponent ?? -1,
-                    "blue": rgb?.blueComponent ?? -1
-                ]
-            )
-            // #endregion
-        }
-        // #region agent log
-        if drawLogCount <= 4 {
-            AgentDebugLog.write(
-                location: "PreviewTextView.draw",
-                message: "super.draw",
-                hypothesisId: "H10",
-                data: ["chars": textStorage?.length ?? 0, "context": NSGraphicsContext.current != nil]
-            )
-        }
-        // #endregion
         super.draw(dirtyRect)
     }
 }
@@ -2941,7 +3425,7 @@ private final class SideBySideDiffView: NSView {
 
     private func setup() {
         wantsLayer = true
-        PreviewTheme.applySurfaceBackground(to: self)
+        PreviewTheme.applyInspectBackground(to: self)
         leftHeader.font = .systemFont(ofSize: 11, weight: .semibold)
         rightHeader.font = .systemFont(ofSize: 11, weight: .semibold)
         leftHeader.lineBreakMode = .byTruncatingMiddle
@@ -2998,6 +3482,177 @@ private final class SideBySideDiffView: NSView {
             rightScroll.trailingAnchor.constraint(equalTo: trailingAnchor),
             rightScroll.bottomAnchor.constraint(equalTo: bottomAnchor)
         ])
+    }
+}
+
+/// Renders PDF pages to bitmaps. Quick Look’s remote host shows those images,
+/// while a live PDFView page layer stays blank.
+private enum PDFPageRasterizer {
+    static func image(for page: PDFPage, width: CGFloat, scale: CGFloat) -> NSImage {
+        let box = page.bounds(for: .cropBox)
+        let rotated = page.rotation == 90 || page.rotation == 270
+        let upright = rotated ? NSSize(width: box.height, height: box.width) : box.size
+        let pageWidth = max(width, 1)
+        let pageHeight = max(pageWidth * upright.height / max(upright.width, 1), 1)
+        let size = NSSize(width: pageWidth, height: pageHeight)
+        let pixel = NSSize(width: size.width * max(scale, 1), height: size.height * max(scale, 1))
+        let image = page.thumbnail(of: pixel, for: .cropBox)
+        image.size = size
+        return image
+    }
+
+    static func pageSize(for page: PDFPage, width: CGFloat) -> NSSize {
+        let box = page.bounds(for: .cropBox)
+        let rotated = page.rotation == 90 || page.rotation == 270
+        let upright = rotated ? NSSize(width: box.height, height: box.width) : box.size
+        let pageWidth = max(width, 1)
+        return NSSize(width: pageWidth, height: max(pageWidth * upright.height / max(upright.width, 1), 1))
+    }
+}
+
+private final class PDFPageStackView: NSView {
+    private var document: PDFDocument?
+    private var pageViews: [NSImageView] = []
+    private var laidOutWidth: CGFloat = 0
+    private var renderToken = UUID()
+    private let inset: CGFloat = 16
+    private let gap: CGFloat = 14
+
+    override var isFlipped: Bool { true }
+
+    var hasDocument: Bool { document != nil }
+
+    func show(document: PDFDocument, width: CGFloat) {
+        self.document = document
+        pageViews.forEach { $0.image = nil }
+        rebuild(width: width, render: true)
+    }
+
+    func clear() {
+        renderToken = UUID()
+        document = nil
+        pageViews.forEach { $0.removeFromSuperview() }
+        pageViews.removeAll()
+        laidOutWidth = 0
+        frame = .zero
+    }
+
+    func relayout(width: CGFloat) {
+        guard document != nil else { return }
+        let nextWidth = max(width, 1)
+        if abs(nextWidth - laidOutWidth) > 1 || pageViews.isEmpty {
+            rebuild(width: nextWidth, render: abs(nextWidth - laidOutWidth) > 8 || pageViews.contains(where: { $0.image == nil }))
+        }
+    }
+
+    func scrollToPage(_ index: Int, in scrollView: NSScrollView?) {
+        guard pageViews.indices.contains(index), let scrollView else { return }
+        let frame = pageViews[index].frame
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: max(frame.minY - gap, 0)))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+
+    private func rebuild(width: CGFloat, render: Bool) {
+        guard let document else { return }
+        let contentWidth = max(width, 1)
+        let pageWidth = max(contentWidth - inset * 2, 40)
+        if pageViews.count != document.pageCount {
+            pageViews.forEach { $0.removeFromSuperview() }
+            pageViews = (0..<document.pageCount).map { _ in
+                let imageView = NSImageView()
+                imageView.imageScaling = .scaleProportionallyUpOrDown
+                imageView.imageAlignment = .alignCenter
+                imageView.wantsLayer = true
+                imageView.layer?.backgroundColor = NSColor.white.cgColor
+                addSubview(imageView)
+                return imageView
+            }
+        }
+
+        var y = inset
+        for index in 0..<document.pageCount {
+            guard let page = document.page(at: index) else { continue }
+            let size = PDFPageRasterizer.pageSize(for: page, width: pageWidth)
+            pageViews[index].frame = NSRect(x: inset, y: y, width: size.width, height: size.height)
+            y += size.height + gap
+        }
+        frame = NSRect(x: 0, y: 0, width: contentWidth, height: max(y - gap + inset, 1))
+        laidOutWidth = contentWidth
+        if render {
+            renderPages(width: pageWidth)
+        }
+    }
+
+    private func renderPages(width: CGFloat) {
+        guard let document else { return }
+        let token = UUID()
+        renderToken = token
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        renderPage(0, document: document, width: width, scale: scale, token: token)
+    }
+
+    private func renderPage(_ index: Int, document: PDFDocument, width: CGFloat, scale: CGFloat, token: UUID) {
+        guard renderToken == token, self.document === document else { return }
+        guard index < document.pageCount, pageViews.indices.contains(index), let page = document.page(at: index) else { return }
+        pageViews[index].image = PDFPageRasterizer.image(for: page, width: width, scale: scale)
+        let next = index + 1
+        if next < document.pageCount {
+            DispatchQueue.main.async { [weak self] in
+                self?.renderPage(next, document: document, width: width, scale: scale, token: token)
+            }
+        }
+    }
+}
+
+private final class PDFThumbnailStripView: NSView {
+    var onSelectPage: ((Int) -> Void)?
+    private var document: PDFDocument?
+    private var buttons: [NSButton] = []
+    private let thumbSize = NSSize(width: 56, height: 72)
+
+    override var isFlipped: Bool { true }
+
+    func show(document: PDFDocument) {
+        self.document = document
+        buttons.forEach { $0.removeFromSuperview() }
+        let scale = window?.backingScaleFactor ?? 2
+        buttons = (0..<document.pageCount).map { index in
+            let button = NSButton(frame: .zero)
+            button.isBordered = false
+            button.imagePosition = .imageOnly
+            button.tag = index
+            button.target = self
+            button.action = #selector(thumbnailClicked(_:))
+            button.setAccessibilityLabel("Page \(index + 1)")
+            if let page = document.page(at: index) {
+                button.image = PDFPageRasterizer.image(for: page, width: thumbSize.width, scale: scale)
+            }
+            addSubview(button)
+            return button
+        }
+        layoutStrip(height: 88)
+    }
+
+    func clear() {
+        document = nil
+        buttons.forEach { $0.removeFromSuperview() }
+        buttons.removeAll()
+        frame = .zero
+    }
+
+    func layoutStrip(height: CGFloat) {
+        let stripHeight = max(height, 1)
+        var x: CGFloat = 10
+        for button in buttons {
+            let y = max((stripHeight - thumbSize.height) / 2, 4)
+            button.frame = NSRect(x: x, y: y, width: thumbSize.width, height: thumbSize.height)
+            x += thumbSize.width + 8
+        }
+        frame = NSRect(x: 0, y: 0, width: max(x + 2, 1), height: stripHeight)
+    }
+
+    @objc private func thumbnailClicked(_ sender: NSButton) {
+        onSelectPage?(sender.tag)
     }
 }
 

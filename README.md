@@ -164,11 +164,13 @@ Click any file in the list to inspect it on the right.
 | **Plist** | XML or binary → pretty Source / nested Formatted tree |
 | **`.env*`** | Values redacted by default; **Reveal secrets** toggle in the preview chrome |
 | **HTML / SVG** | Source / Formatted when markup can be shown; SVG rendered as an image when possible |
-| **Fonts & 3D** | System Quick Look when available; otherwise placeholder |
+| **Fonts** | Specimen preview of the family name and sample glyphs |
+| **3D** | Source text when the model is readable as text; otherwise a placeholder |
 | **Office documents** | Extracted text preview for `.docx`, `.xlsx`, `.pptx`, related OOXML/ODF, and RTF (not a full layout of slides or charts) |
 | **Images** | Inspector with dimensions, color profile, camera/EXIF/GPS when present; iCloud placeholders download when the network allows |
 | **Video & audio** | In-process player with play, scrubber, volume, and playback controls |
-| **PDF & other system types** | System Quick Look surface when a real preview is available |
+| **PDF** | Page preview with a thumbnail strip for multi-page documents |
+| **Other system types** | System Quick Look surface when a real preview is available |
 | **Folders / archives** | Placeholder — use list chevrons to navigate |
 
 Source text is drawn as a bitmap so glyphs composite correctly inside Quick Look’s remote preview. Archive entries reuse extracted bytes for preview and HTML base URLs (no double extraction).
@@ -205,7 +207,7 @@ The host UI uses a System Settings–style sidebar and card layout (brand mark, 
 1. Download **`Dirscope-x.y.z.zip`** from [Releases](https://github.com/NehangPatel23/dirscope/releases)
 2. Move **`Dirscope.app`** to **`/Applications`**
 3. **First open** — see [Gatekeeper](#gatekeeper-ad-hoc-builds) below if macOS blocks the app
-4. Open Dirscope once (registers background helper)
+4. Open Dirscope once (registers the background helper used to open files from archives)
 5. **System Settings → General → Login Items & Extensions → Quick Look** → enable **Dirscope** (the **Quick Look** section — Login Items “Running in background” alone does not load folder previews)
 6. In Finder: select a folder → **Space** or **⌘Y**
 
@@ -367,7 +369,7 @@ gh release create v1.0.0 dist/Dirscope-1.0.0.zip dist/Dirscope-1.0.0.dmg \
 |---------|-----|
 | macOS won’t open the app | [Gatekeeper](#gatekeeper-ad-hoc-builds): Right-click → Open |
 | “Damaged and can’t be opened” | Invalid signature — use 1.1.2+ release or `./install-app.sh` (Right-click → Open won’t fix this) |
-| Default folder icon / size+count in Quick Look | Enable **Quick Look → Dirscope** (not only Login Items) → close panel → `qlmanage -r` → `killall Finder`. Confirm seal: `codesign --verify --deep --strict /Applications/Dirscope.app` |
+| Default folder icon / size+count in Quick Look | Enable **Quick Look → Dirscope** (not only Login Items) → close panel → `qlmanage -r` → `killall Finder`. Confirm seal: `codesign --verify --deep --strict /Applications/Dirscope.app`. Confirm sandbox: `codesign -d --entitlements - /Applications/Dirscope.app/Contents/PlugIns/FolderPreviewExtension.appex` |
 | Two Dirscope entries in Login Items | Old LaunchAgent pointed at `Contents/MacOS/Dirscope` (exec icon). Turn that leftover **off**, keep the app icon entry, reinstall 1.1.2+ / `./install-app.sh` |
 | Extension failed during preview | `./install-app.sh` → `killall Finder` |
 | Blank source / code pane after install | Close Quick Look completely and press Space again so the new extension loads |

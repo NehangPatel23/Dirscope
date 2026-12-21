@@ -113,12 +113,12 @@ The script runs these steps in order:
 
 1. **Clear extended attributes** (`xattr -cr`) on `DerivedData` and source folders to avoid codesign “resource fork” failures
 2. **Regenerate icons** from `scripts/icon-source.png` (skipped with `--skip-icons`, or when Pillow is missing)
-3. **Build** with `xcodebuild` → `DerivedData/Build/Products/Debug/Dirscope.app`
+3. **Build** with `xcodebuild -configuration Release` → `DerivedData/Build/Products/Release/Dirscope.app`
 4. **Bundle `7zz`** into app Resources when `Vendor/7zz/7zz` exists (or after `fetch-7zz.sh`)
-5. **Re-sign** nested `7zz`, the appex, and the app (ad-hoc), then `codesign --verify --deep --strict`
-6. **Install** to `/Applications/Dirscope.app`, clear xattrs, **re-sign again**, and fail the install if verification fails
+5. **Re-sign** nested `7zz`, any `*.dylib` (including Debug `*.debug.dylib`), the appex (with the Quick Look sandbox entitlements), and the app (ad-hoc), then `codesign --verify --deep --strict`. Re-signing the appex without those entitlements makes PlugInKit drop the extension. Nested dylibs must keep the same runtime flag as the appex or dyld refuses to launch it.
+6. **Install** to `/Applications/Dirscope.app`, clear xattrs, **re-sign again**, and fail the install if verification fails or the appex is unsandboxed
 7. **Sync legacy preferences** from `~/Library/Application Support/Dirscope/Preferences.plist` into the extension container (if present)
-8. **Register** `FolderPreviewExtension.appex` with PlugInKit and **reload Quick Look** (`qlmanage -r`)
+8. **Register** `FolderPreviewExtension.appex` with PlugInKit, fail if the plugin is missing, and **reload Quick Look** (`qlmanage -r`)
 9. **Install LaunchAgent** `com.folderpreview.app.openhelper` → `open -na Dirscope.app --args -backgroundOpenHelper` at login
 10. **Open the app** (skipped with `--no-open`)
 
@@ -348,7 +348,7 @@ Environment variables:
 | `NOTARY_PROFILE` | Keychain notarytool profile name |
 | `DIRSCOPE_VERSION` | Marketing version (default `1.0.0`) |
 
-The script builds Release, bundles `7zz`, **always** re-signs nested tools and the app (ad-hoc or Developer ID — required so Gatekeeper does not report the download as “damaged”), optionally submits to Apple (`notarytool submit` + `stapler staple`), and regenerates zip/dmg.
+The script builds Release, bundles `7zz`, **always** re-signs nested tools, the appex (preserving sandbox entitlements), and the app (ad-hoc or Developer ID — required so Gatekeeper does not report the download as “damaged”), optionally submits to Apple (`notarytool submit` + `stapler staple`), and regenerates zip/dmg.
 
 ### Publish to GitHub
 

@@ -95,6 +95,14 @@ enum InlineFilePreviewLoader {
         return PreviewData(bytes: bytes, fileExceedsCap: exceeds)
     }
 
+    static func looksLikeText(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        let sample = data.prefix(8_192)
+        if sample.contains(0) { return false }
+        return String(data: sample, encoding: .utf8) != nil
+            || String(data: sample, encoding: .ascii) != nil
+    }
+
     static func decodeText(from data: Data, fileLargerThanCap: Bool = false) -> String? {
         guard !data.isEmpty else { return nil }
         let body = String(data: data, encoding: .utf8)

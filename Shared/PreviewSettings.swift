@@ -71,9 +71,9 @@ enum PreviewTextSize: String, CaseIterable, Identifiable {
 
     var rowHeight: CGFloat {
         switch self {
-        case .small: return 22
-        case .medium: return 27
-        case .large: return 32
+        case .small: return 28
+        case .medium: return 32
+        case .large: return 36
         }
     }
 
@@ -102,7 +102,8 @@ enum PreviewSettings {
         "showHiddenFiles", "keepFoldersOnTop", "expandChildFolders", "folderDepth",
         "iconZoom", "sortColumnID", "sortAscending", "visibleColumnIDs", "syntaxTheme",
         "terminalBundleID", "editorBundleID", "followSymlinks", "openWithRecentBundleIDs",
-        "smartFilterRaw", "activeTagFilter", "openWithAlwaysByExtension"
+        "smartFilterRaw", "activeTagFilter", "openWithAlwaysByExtension",
+        "previewPaneFraction"
     ]
 
     static let defaultTerminalBundleID = "com.apple.Terminal"
@@ -135,6 +136,18 @@ enum PreviewSettings {
     static var showThumbnails: Bool {
         get { store.object(forKey: "showThumbnails") as? Bool ?? false }
         set { store.set(newValue, forKey: "showThumbnails"); syncAppStorage(key: "showThumbnails", value: newValue) }
+    }
+
+    static var previewPaneFraction: Double {
+        get {
+            let stored = store.object(forKey: "previewPaneFraction") as? Double ?? (520.0 / 1240.0)
+            return min(max(stored, 0.25), 0.65)
+        }
+        set {
+            let clamped = min(max(newValue, 0.25), 0.65)
+            store.set(clamped, forKey: "previewPaneFraction")
+            syncAppStorage(key: "previewPaneFraction", value: clamped)
+        }
     }
 
     static var showPathBar: Bool {
@@ -390,7 +403,8 @@ enum PreviewSettings {
             "editorBundleID": defaultEditorBundleID(),
             "smartFilterRaw": "all",
             "activeTagFilter": "",
-            "openWithAlwaysByExtension": [String: String]()
+            "openWithAlwaysByExtension": [String: String](),
+            "previewPaneFraction": 520.0 / 1240.0
         ])
     }
 

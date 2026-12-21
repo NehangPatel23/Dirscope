@@ -1,12 +1,25 @@
 import AppKit
 
 private final class NestedTableRowView: NSTableRowView {
+    var isHovered = false {
+        didSet { needsDisplay = true }
+    }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        super.drawBackground(in: dirtyRect)
+        guard !isSelected, isHovered else { return }
+        fillRoundedRow(PreviewTheme.rowHoverFill)
+    }
+
     override func drawSelection(in dirtyRect: NSRect) {
         guard isSelected else { return }
-        let rect = bounds.insetBy(dx: 6, dy: 1)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
-        let alpha: CGFloat = isEmphasized ? 0.14 : 0.08
-        NSColor.labelColor.withAlphaComponent(alpha).setFill()
+        fillRoundedRow(isEmphasized ? PreviewTheme.rowSelectionFill : PreviewTheme.brandAccent.withAlphaComponent(0.14))
+    }
+
+    private func fillRoundedRow(_ color: NSColor) {
+        let rect = bounds.insetBy(dx: 8, dy: 2)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+        color.setFill()
         path.fill()
     }
 }
@@ -44,6 +57,8 @@ final class FolderContentsTableView: NSTableView {
     private let header = PreviewTableHeaderView()
     private var expansionToken = UUID()
     private var pendingExpansions: [String: UUID] = [:]
+    private var hoveredRow = -1
+    private var hoverTrackingArea: NSTrackingArea?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -224,7 +239,7 @@ final class FolderContentsTableView: NSTableView {
         for tableColumn in tableColumns {
             guard let column = PreviewColumn(rawValue: tableColumn.identifier.rawValue) else { continue }
                 tableColumn.headerCell.title = column.title
-            tableColumn.headerCell.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+            tableColumn.headerCell.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
             if column == active {
                 let symbol = ascending ? "chevron.up" : "chevron.down"
                 let image = NSImage(systemSymbolName: symbol, accessibilityDescription: ascending ? "Ascending" : "Descending")
@@ -287,14 +302,16 @@ final class FolderContentsTableView: NSTableView {
 
     private func configure() {
         headerView = header
+        header.frame.size.height = 28
         header.columnMenuProvider = { [weak self] in self?.makeColumnMenu() }
 
         style = .plain
         allowsMultipleSelection = true
         usesAlternatingRowBackgroundColors = false
         gridStyleMask = []
-        intercellSpacing = NSSize(width: 8, height: 2)
+        intercellSpacing = NSSize(width: 10, height: 1)
         backgroundColor = .clear
+        headerView?.wantsLayer = true
         columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         allowsColumnReordering = false
         allowsColumnResizing = true
@@ -318,7 +335,49 @@ final class FolderContentsTableView: NSTableView {
     private func applyStyle() {
         let scaled = textSize.rowHeight * zoom
         let thumbnail = showThumbnails ? textSize.thumbnailSize * zoom + 8 : scaled
-        rowHeight = max(scaled, thumbnail, 20)
+        rowHeight = max(scaled, thumbnail, 24)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        let point = convert(event.locationInWindow, from: nil)
+        updateHoveredRow(row(at: point))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        updateHoveredRow(-1)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.acceptsMouseMovedEvents = true
+    }
+
+    private func updateHoveredRow(_ row: Int) {
+        guard row != hoveredRow else { return }
+        if hoveredRow >= 0, let previous = rowView(atRow: hoveredRow, makeIfNecessary: false) as? NestedTableRowView {
+            previous.isHovered = false
+        }
+        hoveredRow = row
+        if row >= 0, let current = rowView(atRow: row, makeIfNecessary: false) as? NestedTableRowView {
+            current.isHovered = true
+        }
     }
 
     func applyZoom(_ zoom: Double) {
@@ -835,7 +894,7 @@ private final class IndentedTextCell: NSTableCellView {
         storedBarFraction = sizeBarFraction ?? 0
 
         let size = max(10, textSize.pointSize * zoom)
-        label.font = .systemFont(ofSize: size, weight: .regular)
+        label.font = .monospacedDigitSystemFont(ofSize: size, weight: .regular)
         label.textColor = .secondaryLabelColor
         label.alignment = alignment
         label.stringValue = text
@@ -852,7 +911,7 @@ private final class IndentedTextCell: NSTableCellView {
         if storedBarFraction > 0 {
             let trackWidth = max(24, bounds.width - indent - 8)
             barWidthConstraint?.constant = trackWidth * min(1, storedBarFraction)
-            barView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
+            barView.layer?.backgroundColor = PreviewTheme.brandAccent.withAlphaComponent(0.16).cgColor
             barView.isHidden = false
         } else {
             barWidthConstraint?.constant = 0

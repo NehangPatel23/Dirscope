@@ -19,6 +19,10 @@ final class PreviewFooterView: NSView {
     private let pathIcon = NSImageView()
     private let pathSegmentsStack = NSStackView()
     private let pathGroup = NSStackView()
+    private let pathPill = NSView()
+    private var pathPillCollapsedWidth: NSLayoutConstraint?
+    private var pathGroupLeading: NSLayoutConstraint?
+    private var pathGroupTrailing: NSLayoutConstraint?
     private var configuredPathComponents: [PathComponent] = []
     private let trailingStack = NSStackView()
     private let viewModeControl = NSSegmentedControl()
@@ -27,6 +31,7 @@ final class PreviewFooterView: NSView {
     private let zoomOutIcon = NSImageView()
     private let zoomSlider = NSSlider()
     private let zoomInIcon = NSImageView()
+    private let statusLabel = NSTextField(labelWithString: "")
     private let openButton = NSButton(title: "Open with Dirscope…", target: nil, action: nil)
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
     private let actionsButton = NSButton()
@@ -53,7 +58,9 @@ final class PreviewFooterView: NSView {
         iconZoom: Double
     ) {
         let showPath = showPathBar && !pathComponents.isEmpty
+        pathPill.isHidden = !showPath
         pathGroup.isHidden = !showPath
+        pathPillCollapsedWidth?.isActive = !showPath
         configuredPathComponents = pathComponents
         rebuildPathSegments(
             components: pathComponents,
@@ -69,6 +76,9 @@ final class PreviewFooterView: NSView {
         }
 
         zoomSlider.doubleValue = iconZoom
+        statusLabel.stringValue = statusText
+        statusLabel.toolTip = statusText
+        statusLabel.isHidden = statusText.isEmpty
     }
 
     func setOpenEnabled(_ enabled: Bool) {
@@ -82,7 +92,10 @@ final class PreviewFooterView: NSView {
     }
 
     func refreshAppearance() {
-        PreviewTheme.refreshSurfaceBackground(on: self)
+        PreviewTheme.refreshChromeBackground(on: self)
+        PreviewTheme.applyHairline(topSeparator)
+        pathPill.layer?.backgroundColor = PreviewTheme.listBackground.cgColor
+        pathPill.layer?.borderColor = PreviewTheme.hairlineColor.cgColor
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -91,15 +104,25 @@ final class PreviewFooterView: NSView {
     }
 
     private func setup() {
-        PreviewTheme.applySurfaceBackground(to: self)
+        PreviewTheme.applyChromeBackground(to: self)
 
-        topSeparator.boxType = .separator
         topSeparator.translatesAutoresizingMaskIntoConstraints = false
+        PreviewTheme.applyHairline(topSeparator)
+
+        pathPill.translatesAutoresizingMaskIntoConstraints = false
+        pathPill.wantsLayer = true
+        pathPill.layer?.cornerRadius = 8
+        pathPill.layer?.borderWidth = 1
+        pathPill.layer?.backgroundColor = PreviewTheme.listBackground.cgColor
+        pathPill.layer?.borderColor = PreviewTheme.hairlineColor.cgColor
+        pathPill.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        pathPill.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pathPillCollapsedWidth = pathPill.widthAnchor.constraint(equalToConstant: 0)
 
         pathIcon.translatesAutoresizingMaskIntoConstraints = false
         pathIcon.imageScaling = .scaleProportionallyDown
-        pathIcon.contentTintColor = .secondaryLabelColor
-        pathIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "Path")
+        pathIcon.contentTintColor = PreviewTheme.brandAccent
+        pathIcon.image = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: "Path")
         pathIcon.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
 
         pathSegmentsStack.translatesAutoresizingMaskIntoConstraints = false
@@ -143,6 +166,15 @@ final class PreviewFooterView: NSView {
 
         configureZoomIcon(zoomOutIcon, symbol: "minus.magnifyingglass", description: "Zoom out")
         configureZoomIcon(zoomInIcon, symbol: "plus.magnifyingglass", description: "Zoom in")
+
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        statusLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        statusLabel.textColor = .secondaryLabelColor
+        statusLabel.alignment = .right
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        statusLabel.setContentHuggingPriority(.required, for: .horizontal)
+        statusLabel.setAccessibilityLabel("Folder summary")
 
         zoomSlider.minValue = 0.6
         zoomSlider.maxValue = 1.6
@@ -191,7 +223,6 @@ final class PreviewFooterView: NSView {
         pathIcon.heightAnchor.constraint(equalToConstant: 14).isActive = true
         pathGroup.addArrangedSubview(pathIcon)
         pathGroup.addArrangedSubview(pathSegmentsStack)
-        trailingStack.addArrangedSubview(pathGroup)
         trailingStack.addArrangedSubview(cancelButton)
         trailingStack.addArrangedSubview(openButton)
         trailingStack.addArrangedSubview(actionsButton)
@@ -200,6 +231,9 @@ final class PreviewFooterView: NSView {
         addSubview(viewModeControl)
         addSubview(navUpButton)
         addSubview(navDownButton)
+        addSubview(pathPill)
+        pathPill.addSubview(pathGroup)
+        addSubview(statusLabel)
         addSubview(zoomOutIcon)
         addSubview(zoomSlider)
         addSubview(zoomInIcon)
@@ -209,8 +243,9 @@ final class PreviewFooterView: NSView {
             topSeparator.topAnchor.constraint(equalTo: topAnchor),
             topSeparator.leadingAnchor.constraint(equalTo: leadingAnchor),
             topSeparator.trailingAnchor.constraint(equalTo: trailingAnchor),
+            topSeparator.heightAnchor.constraint(equalToConstant: 1),
 
-            viewModeControl.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            viewModeControl.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             viewModeControl.centerYAnchor.constraint(equalTo: centerYAnchor),
             viewModeControl.widthAnchor.constraint(equalToConstant: 148),
 
@@ -224,9 +259,25 @@ final class PreviewFooterView: NSView {
             navDownButton.widthAnchor.constraint(equalToConstant: 28),
             navDownButton.heightAnchor.constraint(equalToConstant: 24),
 
-            zoomSlider.centerXAnchor.constraint(equalTo: centerXAnchor),
+            pathPill.leadingAnchor.constraint(equalTo: navDownButton.trailingAnchor, constant: 12),
+            pathPill.centerYAnchor.constraint(equalTo: centerYAnchor),
+            pathPill.heightAnchor.constraint(equalToConstant: 28),
+            {
+                let minWidth = pathPill.widthAnchor.constraint(greaterThanOrEqualToConstant: 72)
+                minWidth.priority = .defaultHigh
+                return minWidth
+            }(),
+            pathPill.trailingAnchor.constraint(lessThanOrEqualTo: statusLabel.leadingAnchor, constant: -12),
+
+            pathGroup.centerYAnchor.constraint(equalTo: pathPill.centerYAnchor),
+
+            statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            statusLabel.trailingAnchor.constraint(equalTo: zoomOutIcon.leadingAnchor, constant: -14),
+            statusLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 220),
+
             zoomSlider.centerYAnchor.constraint(equalTo: centerYAnchor),
-            zoomSlider.widthAnchor.constraint(equalToConstant: 132),
+            zoomSlider.trailingAnchor.constraint(equalTo: trailingStack.leadingAnchor, constant: -38),
+            zoomSlider.widthAnchor.constraint(equalToConstant: 108),
 
             zoomOutIcon.centerYAnchor.constraint(equalTo: zoomSlider.centerYAnchor),
             zoomOutIcon.trailingAnchor.constraint(equalTo: zoomSlider.leadingAnchor, constant: -6),
@@ -240,10 +291,18 @@ final class PreviewFooterView: NSView {
 
             trailingStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             trailingStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            trailingStack.leadingAnchor.constraint(greaterThanOrEqualTo: zoomInIcon.trailingAnchor, constant: 16),
 
             heightAnchor.constraint(equalToConstant: Self.preferredHeight)
         ])
+
+        zoomInIcon.trailingAnchor.constraint(lessThanOrEqualTo: trailingStack.leadingAnchor, constant: -12).isActive = true
+
+        pathGroupLeading = pathGroup.leadingAnchor.constraint(equalTo: pathPill.leadingAnchor, constant: 10)
+        pathGroupTrailing = pathGroup.trailingAnchor.constraint(equalTo: pathPill.trailingAnchor, constant: -10)
+        pathGroupLeading?.priority = .required
+        pathGroupTrailing?.priority = .required
+        pathGroupLeading?.isActive = true
+        pathGroupTrailing?.isActive = true
     }
 
     private func configureNavButton(_ button: NSButton, symbol: String, description: String, action: Selector) {
@@ -277,13 +336,26 @@ final class PreviewFooterView: NSView {
             view.removeFromSuperview()
         }
 
-        for (index, component) in components.enumerated() where !component.name.isEmpty {
-            if index > 0 {
+        let visible = truncatedPathComponents(components)
+        for (visibleIndex, entry) in visible.enumerated() where !entry.component.name.isEmpty {
+            let index = entry.index
+            let component = entry.component
+            if visibleIndex > 0 {
                 let separator = NSTextField(labelWithString: "›")
                 separator.font = .systemFont(ofSize: 11, weight: .medium)
                 separator.textColor = .tertiaryLabelColor
                 separator.setContentHuggingPriority(.required, for: .horizontal)
                 pathSegmentsStack.addArrangedSubview(separator)
+            }
+
+            if entry.isEllipsis {
+                let ellipsis = NSTextField(labelWithString: "…")
+                ellipsis.font = .systemFont(ofSize: 12, weight: .medium)
+                ellipsis.textColor = .tertiaryLabelColor
+                ellipsis.toolTip = components.map(\.name).joined(separator: " / ")
+                ellipsis.setContentHuggingPriority(.required, for: .horizontal)
+                pathSegmentsStack.addArrangedSubview(ellipsis)
+                continue
             }
 
             let navigable = component.isNavigable(
@@ -302,7 +374,8 @@ final class PreviewFooterView: NSView {
             button.isEnabled = navigable
             button.setButtonType(.momentaryChange)
             button.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            button.setContentCompressionResistancePriority(index == components.count - 1 ? .defaultHigh : .defaultLow, for: .horizontal)
+            (button.cell as? NSButtonCell)?.lineBreakMode = .byTruncatingMiddle
             let pathHint = navigable ? "Navigate to \(component.name)" : component.name
             button.setAccessibilityLabel(pathHint)
             button.setAccessibilityRole(.button)
@@ -311,6 +384,29 @@ final class PreviewFooterView: NSView {
             }
             pathSegmentsStack.addArrangedSubview(button)
         }
+    }
+
+    private struct VisiblePathEntry {
+        let index: Int
+        let component: PathComponent
+        let isEllipsis: Bool
+    }
+
+    private func truncatedPathComponents(_ components: [PathComponent]) -> [VisiblePathEntry] {
+        let named = components.enumerated().filter { !$0.element.name.isEmpty }
+        guard named.count > 4 else {
+            return named.map { VisiblePathEntry(index: $0.offset, component: $0.element, isEllipsis: false) }
+        }
+        let tail = named.suffix(3)
+        var visible: [VisiblePathEntry] = [
+            VisiblePathEntry(
+                index: -1,
+                component: PathComponent(name: "…", url: nil, icon: nil),
+                isEllipsis: true
+            )
+        ]
+        visible.append(contentsOf: tail.map { VisiblePathEntry(index: $0.offset, component: $0.element, isEllipsis: false) })
+        return visible
     }
 
     @objc private func viewModeChanged() {

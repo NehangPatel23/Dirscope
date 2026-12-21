@@ -8,10 +8,23 @@ enum BinaryHexPreview {
     static func prefersHexPreview(fileName: String) -> Bool {
         let ext = URL(fileURLWithPath: fileName).pathExtension
         guard !ext.isEmpty, let type = UTType(filenameExtension: ext) else { return false }
-        if type.conforms(to: .data) { return true }
-        if type.conforms(to: .executable) { return true }
-        if type.conforms(to: .unixExecutable) { return true }
-        return false
+        if type.conforms(to: .text)
+            || type.conforms(to: .sourceCode)
+            || type.conforms(to: .plainText)
+            || type.conforms(to: .image)
+            || type.conforms(to: .pdf)
+            || type.conforms(to: .audiovisualContent)
+            || type.conforms(to: .audio)
+            || type.conforms(to: .movie)
+            || type.conforms(to: .archive) {
+            return false
+        }
+        if type.conforms(to: .executable) || type.conforms(to: .unixExecutable) {
+            return true
+        }
+        // `public.data` is the parent of nearly every file type. Only treat a type
+        // as a raw hex dump when it is declared as opaque data, not merely conforming to it.
+        return type.identifier == UTType.data.identifier
     }
 
     static func format(data: Data) -> String {

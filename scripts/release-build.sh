@@ -87,10 +87,31 @@ resign_app_bundle() {
   local sign_identity="$2"
   sign_nested_tools "${app_path}" "${sign_identity}"
   local appex="${app_path}/Contents/PlugIns/FolderPreviewExtension.appex"
+  local appex_entitlements="${ROOT}/FolderPreviewExtension/FolderPreviewExtension.entitlements"
+  # codesign --force without --entitlements strips the Quick Look sandbox.
+  # PlugInKit then ignores the extension and Finder shows the stock folder preview.
   if [[ -d "${appex}" ]]; then
-    codesign --force --options runtime --sign "${sign_identity}" "${appex}"
+    codesign --force --options runtime --entitlements "${appex_entitlements}" --sign "${sign_identity}" "${appex}"
   fi
   codesign --force --options runtime --sign "${sign_identity}" "${app_path}"
+}
+
+require_appex_sandbox() {
+  local appex="$1"
+  if ! codesign -d --entitlements - "${appex}" 2>/dev/null | grep -q 'com.apple.security.app-sandbox'; then
+    echo "Release build failed: ${appex} is missing the App Sandbox entitlement." >&2
+    exit 1
+  fi
+}
+
+require_universal_binary() {
+  local binary="$1"
+  local arches
+  arches="$(lipo -archs "${binary}" 2>/dev/null || true)"
+  if [[ "${arches}" != *arm64* || "${arches}" != *x86_64* ]]; then
+    echo "Release build failed: ${binary} is not universal (found: ${arches:-none})." >&2
+    exit 1
+  fi
 }
 
 bundle_7zz_into_app() {
@@ -116,9 +137,13 @@ sign_nested_tools() {
   local app_path="$1"
   local sign_identity="$2"
   local seven_zip="${app_path}/Contents/Resources/7zz"
+  local dylib
   if [[ -f "${seven_zip}" ]]; then
     codesign --force --options runtime --sign "${sign_identity}" "${seven_zip}"
   fi
+  while IFS= read -r dylib; do
+    codesign --force --options runtime --sign "${sign_identity}" "${dylib}"
+  done < <(find "${app_path}" -type f -name '*.dylib')
 }
 
 mkdir -p "${DIST_DIR}"
@@ -133,6 +158,8 @@ BUILD_ARGS=(
   MARKETING_VERSION="${VERSION}"
   CURRENT_PROJECT_VERSION="${VERSION}"
   ENABLE_HARDENED_RUNTIME=YES
+  ARCHS="arm64 x86_64"
+  ONLY_ACTIVE_ARCH=NO
 )
 
 if $HAS_DEVELOPER_ID && [[ -n "${DEVELOPMENT_TEAM}" ]]; then
@@ -171,6 +198,7 @@ xattr -cr "${SOURCE_APP}" 2>/dev/null || true
 echo "Re-signing after bundling nested tools (identity: ${SIGN_IDENTITY})..."
 resign_app_bundle "${SOURCE_APP}" "${SIGN_IDENTITY}"
 codesign --verify --deep --strict --verbose=2 "${SOURCE_APP}"
+require_appex_sandbox "${SOURCE_APP}/Contents/PlugIns/FolderPreviewExtension.appex"
 
 ZIP_PATH="${DIST_DIR}/Dirscope-${VERSION}.zip"
 DMG_PATH="${DIST_DIR}/Dirscope-${VERSION}.dmg"
@@ -183,6 +211,12 @@ ditto "${SOURCE_APP}" "${STAGED_APP}"
 xattr -cr "${STAGED_APP}" 2>/dev/null || true
 resign_app_bundle "${STAGED_APP}" "${SIGN_IDENTITY}"
 codesign --verify --deep --strict "${STAGED_APP}"
+require_appex_sandbox "${STAGED_APP}/Contents/PlugIns/FolderPreviewExtension.appex"
+require_universal_binary "${STAGED_APP}/Contents/MacOS/Dirscope"
+require_universal_binary "${STAGED_APP}/Contents/PlugIns/FolderPreviewExtension.appex/Contents/MacOS/FolderPreviewExtension"
+if [[ -f "${STAGED_APP}/Contents/Resources/7zz" ]]; then
+  require_universal_binary "${STAGED_APP}/Contents/Resources/7zz"
+fi
 
 (
   cd "${STAGE_DIR}"
@@ -226,8 +260,11 @@ cat > "${DIST_DIR}/RELEASE-${VERSION}.md" <<EOF
 1. Download \`Dirscope-${VERSION}.zip\` (or the DMG if provided).
 2. Move \`Dirscope.app\` to \`/Applications\`.
 3. First open may show an unidentified-developer warning — **Right-click → Open**, or **Privacy & Security → Open Anyway**. If macOS says the app is **damaged**, that is a broken signature; use a newer release or build from source.
-4. Open Dirscope once, then enable the Quick Look extension in **System Settings → General → Login Items & Extensions → Quick Look**.
-5. In Finder, select a folder and press **Space** or **⌘Y**.
+4. Open Dirscope once. This registers the background helper used to open files from archives.
+5. Enable the Quick Look extension in **System Settings → General → Login Items & Extensions → Quick Look**.
+6. In Finder, select a folder and press **Space** or **⌘Y**.
+
+This build runs on Apple silicon and Intel Macs with macOS 13 or later.
 
 ## Archive support
 

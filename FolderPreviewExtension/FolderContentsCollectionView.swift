@@ -69,7 +69,7 @@ final class FolderContentsCollectionView: NSView, NSCollectionViewDataSource, NS
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
-        scrollView.scrollerStyle = .legacy
+        scrollView.scrollerStyle = .overlay
 
         collectionView.collectionViewLayout = gridLayout
         collectionView.dataSource = self
@@ -197,9 +197,9 @@ final class FolderContentsCollectionView: NSView, NSCollectionViewDataSource, NS
         gridLayout.minimumItemSize = NSSize(width: size, height: size + 36)
         gridLayout.maximumItemSize = NSSize(width: size + 16, height: size + 44)
         gridLayout.margins = NSEdgeInsets(
-            top: 8,
+            top: 12,
             left: PreviewTheme.contentInset,
-            bottom: 8,
+            bottom: 12,
             right: PreviewTheme.contentInset
         )
         collectionView.collectionViewLayout = gridLayout
@@ -538,7 +538,7 @@ final class FolderIconItem: NSCollectionViewItem {
         let dimensions = item.formattedDimensions
         if dimensions != "--" {
             detailLabel.font = .systemFont(ofSize: textSize.pointSize - 2)
-            detailLabel.textColor = .linkColor
+            detailLabel.textColor = .secondaryLabelColor
             detailLabel.stringValue = dimensions
             detailLabel.isHidden = false
         } else {
@@ -578,8 +578,9 @@ final class FolderIconItem: NSCollectionViewItem {
     override var isSelected: Bool {
         didSet {
             view.layer?.backgroundColor = isSelected
-                ? NSColor.selectedContentBackgroundColor.withAlphaComponent(0.25).cgColor
+                ? PreviewTheme.rowSelectionFill.cgColor
                 : NSColor.clear.cgColor
+            view.layer?.cornerRadius = PreviewTheme.cornerRadius
         }
     }
 }

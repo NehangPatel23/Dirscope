@@ -36,7 +36,7 @@ enum ArchiveEntryOpenBridge {
         guard !SharedPreferencesStore.isQuickLookExtension else { return false }
 
         if CommandLine.arguments.contains(registerLoginItemArgument) {
-            startBackgroundOpenHelperIfNeeded()
+            ensureBackgroundOpenHelperInstalled()
             return true
         }
 
@@ -70,7 +70,19 @@ enum ArchiveEntryOpenBridge {
         _ = processPendingOpenIfNeeded()
 
         if !isBackgroundOpenHelperMode {
+            ensureBackgroundOpenHelperInstalled()
+        }
+    }
+
+    /// Release installs never run `install-app.sh`, so the first app launch must
+    /// write the LaunchAgent and start the helper. Re-point it when the app moves.
+    static func ensureBackgroundOpenHelperInstalled() {
+        guard !SharedPreferencesStore.isQuickLookExtension else { return }
+        guard !isBackgroundOpenHelperMode else { return }
+        if launchAgentPointsAtCurrentApp() {
             startBackgroundOpenHelperIfNeeded()
+        } else {
+            _ = reinstallBackgroundOpenHelper()
         }
     }
 
@@ -136,6 +148,16 @@ enum ArchiveEntryOpenBridge {
 
     static func isLaunchAgentInstalled() -> Bool {
         FileManager.default.fileExists(atPath: launchAgentPlistURL.path)
+    }
+
+    private static func launchAgentPointsAtCurrentApp() -> Bool {
+        guard let appURL = resolvedHelperAppURL(),
+              let data = try? Data(contentsOf: launchAgentPlistURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let arguments = plist["ProgramArguments"] as? [String] else {
+            return false
+        }
+        return arguments.contains(appURL.path)
     }
 
     static func isBackgroundHelperRunning() -> Bool {

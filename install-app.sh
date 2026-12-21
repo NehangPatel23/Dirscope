@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 APP_NAME="Dirscope.app"
-BUILD_DIR="$ROOT/DerivedData/Build/Products/Debug"
+BUILD_DIR="$ROOT/DerivedData/Build/Products/Release"
 SOURCE_APP="$BUILD_DIR/Dirscope.app"
 DEST_APP="/Applications/${APP_NAME}"
 OPEN_APP=true
@@ -54,18 +54,35 @@ bundle_7zz_into_app() {
 }
 
 # Bundling 7zz or clearing xattrs after copy can invalidate the seal — always re-sign.
+# Re-signing without --entitlements strips the Quick Look sandbox, and PlugInKit
+# then drops the extension so Finder falls back to the stock folder preview.
 resign_app_bundle() {
   local app_path="$1"
   local seven_zip="${app_path}/Contents/Resources/7zz"
   local appex="${app_path}/Contents/PlugIns/FolderPreviewExtension.appex"
+  local appex_entitlements="$ROOT/FolderPreviewExtension/FolderPreviewExtension.entitlements"
+  local dylib
 
   if [[ -f "${seven_zip}" ]]; then
     codesign --force --options runtime --sign - "${seven_zip}"
   fi
+  # Debug builds load *.debug.dylib. Those nested libraries must use the same
+  # runtime flag as the host/appex, or dyld refuses to launch the extension.
+  while IFS= read -r dylib; do
+    codesign --force --options runtime --sign - "${dylib}"
+  done < <(find "${app_path}" -type f -name '*.dylib')
   if [[ -d "${appex}" ]]; then
-    codesign --force --options runtime --sign - "${appex}"
+    codesign --force --options runtime --entitlements "${appex_entitlements}" --sign - "${appex}"
   fi
   codesign --force --options runtime --sign - "${app_path}"
+}
+
+require_appex_sandbox() {
+  local appex="$1"
+  if ! codesign -d --entitlements - "${appex}" 2>/dev/null | grep -q 'com.apple.security.app-sandbox'; then
+    echo "Install failed: ${appex} is missing the App Sandbox entitlement." >&2
+    exit 1
+  fi
 }
 
 echo "Building Dirscope..."
@@ -82,6 +99,7 @@ clear_codesign_xattrs
 xcodebuild \
   -project "$ROOT/FolderPreviewApp.xcodeproj" \
   -scheme FolderPreviewApp \
+  -configuration Release \
   -derivedDataPath "$ROOT/DerivedData" \
   build
 
@@ -95,6 +113,7 @@ xattr -cr "${SOURCE_APP}" 2>/dev/null || true
 echo "Re-signing build products after bundling nested tools..."
 resign_app_bundle "${SOURCE_APP}"
 codesign --verify --deep --strict "${SOURCE_APP}"
+require_appex_sandbox "${SOURCE_APP}/Contents/PlugIns/FolderPreviewExtension.appex"
 
 echo "Installing to ${DEST_APP}..."
 rm -rf "$DEST_APP"
@@ -107,6 +126,7 @@ if ! codesign --verify --deep --strict "${DEST_APP}"; then
   echo "Install failed: ${DEST_APP} has an invalid code signature." >&2
   exit 1
 fi
+require_appex_sandbox "${DEST_APP}/Contents/PlugIns/FolderPreviewExtension.appex"
 
 CONTAINER_PREFS="${HOME}/Library/Containers/com.folderpreview.app.preview/Data/Library/Application Support/Dirscope/Preferences.plist"
 LEGACY_PREFS="${HOME}/Library/Application Support/Dirscope/Preferences.plist"
@@ -117,10 +137,19 @@ if [[ -f "${LEGACY_PREFS}" ]]; then
 fi
 
 APPEX_DEST="${DEST_APP}/Contents/PlugIns/FolderPreviewExtension.appex"
+APPEX_BUILD="${SOURCE_APP}/Contents/PlugIns/FolderPreviewExtension.appex"
+if [[ -d "${APPEX_BUILD}" ]]; then
+  /usr/bin/pluginkit -r "${APPEX_BUILD}" >/dev/null 2>&1 || true
+fi
 if [[ -d "${APPEX_DEST}" ]]; then
   # Prefer the /Applications copy over leftover DerivedData or /tmp builds.
-  /usr/bin/pluginkit -a "${APPEX_DEST}" >/dev/null 2>&1 || true
-  /usr/bin/pluginkit -e use -i com.folderpreview.app.preview >/dev/null 2>&1 || true
+  /usr/bin/pluginkit -a "${APPEX_DEST}"
+  /usr/bin/pluginkit -e use -i com.folderpreview.app.preview
+  if ! /usr/bin/pluginkit -m -A -D -i com.folderpreview.app.preview | grep -q 'com.folderpreview.app.preview'; then
+    echo "Install failed: Quick Look did not register com.folderpreview.app.preview." >&2
+    echo "Enable Dirscope under System Settings → General → Login Items & Extensions → Quick Look." >&2
+    exit 1
+  fi
 fi
 /usr/bin/qlmanage -r >/dev/null 2>&1 || true
 

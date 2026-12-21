@@ -35,7 +35,7 @@ final class FolderNameCellView: NSTableCellView {
             disclosureView.alphaValue = 0
             disclosureView.image = nil
             nameField.font = PreviewTheme.bodyFont(size: textSize)
-            nameField.textColor = .linkColor
+            nameField.textColor = PreviewTheme.brandAccent
             nameField.stringValue = item.name
             fileIconView.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: nil)
             fileIconView.contentTintColor = .linkColor
@@ -56,12 +56,9 @@ final class FolderNameCellView: NSTableCellView {
             )
             disclosureView.contentTintColor = .secondaryLabelColor
 
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: PreviewTheme.bodyFont(size: textSize),
-                .foregroundColor: NSColor.labelColor,
-                .underlineStyle: NSUnderlineStyle.single.rawValue
-            ]
-            nameField.attributedStringValue = NSAttributedString(string: item.name, attributes: attrs)
+            nameField.font = PreviewTheme.folderFont(size: textSize)
+            nameField.textColor = .labelColor
+            nameField.stringValue = item.name
         } else {
             disclosureView.alphaValue = 0
             disclosureView.image = nil
@@ -185,10 +182,10 @@ final class FolderNameCellView: NSTableCellView {
             disclosureView.widthAnchor.constraint(equalToConstant: 14),
             disclosureView.heightAnchor.constraint(equalToConstant: 14),
 
-            fileIconView.leadingAnchor.constraint(equalTo: disclosureView.trailingAnchor, constant: 4),
+            fileIconView.leadingAnchor.constraint(equalTo: disclosureView.trailingAnchor, constant: 5),
             fileIconView.centerYAnchor.constraint(equalTo: centerYAnchor),
-            fileIconView.widthAnchor.constraint(equalToConstant: 16),
-            fileIconView.heightAnchor.constraint(equalToConstant: 16),
+            fileIconView.widthAnchor.constraint(equalToConstant: 20),
+            fileIconView.heightAnchor.constraint(equalToConstant: 20),
 
             nameField.leadingAnchor.constraint(equalTo: fileIconView.trailingAnchor, constant: 8),
             nameField.centerYAnchor.constraint(equalTo: centerYAnchor),
