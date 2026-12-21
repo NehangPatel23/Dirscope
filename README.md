@@ -206,10 +206,30 @@ The host UI uses a System Settings–style sidebar and card layout (brand mark, 
 
 1. Download **`Dirscope-x.y.z.zip`** from [Releases](https://github.com/NehangPatel23/dirscope/releases)
 2. Move **`Dirscope.app`** to **`/Applications`**
-3. **First open** — see [Gatekeeper](#gatekeeper-ad-hoc-builds) below if macOS blocks the app
+3. Double-click **Dirscope**. If macOS blocks it, follow [Open Dirscope the first time](#open-dirscope-the-first-time)
 4. Open Dirscope once (registers the background helper used to open files from archives)
 5. **System Settings → General → Login Items & Extensions → Quick Look** → enable **Dirscope** (the **Quick Look** section — Login Items “Running in background” alone does not load folder previews)
 6. In Finder: select a folder → **Space** or **⌘Y**
+
+### Open Dirscope the first time
+
+GitHub builds are signed for distribution without Apple notarization, so the first launch is blocked. This is expected. The app is not damaged.
+
+1. Double-click **Dirscope** in **Applications**.
+2. When this dialog appears, click **Done**. Leave **Move to Trash** alone.
+
+<p align="center">
+  <img src="docs/install/gatekeeper-not-opened.png" alt="macOS dialog saying Dirscope was not opened because Apple could not verify it is free of malware" width="320" />
+</p>
+
+3. Open **System Settings → Privacy & Security**. You may need to scroll down.
+4. In **Security**, find the message that Dirscope was blocked, then click **Open Anyway**.
+5. Click **Open Anyway** again if macOS asks you to confirm, then enter your Mac login password.
+6. Open Dirscope again. After this approval, a normal double-click works.
+
+**Open Anyway** is available for about an hour after the blocked launch. If the button is missing, double-click Dirscope again, click **Done**, and return to **Privacy & Security**.
+
+If you already clicked **Move to Trash**, download the zip again and start from step 1.
 
 ### Option B — Build from source (recommended for developers)
 
@@ -243,14 +263,11 @@ Optional: `./scripts/fetch-7zz.sh` before install for sandboxed **7z/rar** suppo
 
 By default, GitHub release zips are **ad-hoc signed** when no **Developer ID Application** identity is available. `scripts/release-build.sh` auto-detects Developer ID and notarizes when both that identity and `NOTARY_PROFILE` are present. After bundling the optional `7zz` helper, the release script **re-signs** the app (including ad-hoc) so the code signature stays valid.
 
-**You may see:** *“Dirscope can’t be opened because Apple cannot check it for malicious software.”*
+**You may see:** *“Dirscope Not Opened. Apple could not verify Dirscope is free of malware…”*
 
-**To install anyway:**
+Follow [Open Dirscope the first time](#open-dirscope-the-first-time): click **Done**, then use **System Settings → Privacy & Security → Open Anyway**.
 
-1. **Right-click** `Dirscope.app` → **Open** → confirm, **or**
-2. **System Settings → Privacy & Security → Open Anyway** after the first blocked attempt
-
-**“Dirscope is damaged and can’t be opened”** is different — that means Gatekeeper rejected an **invalid** signature (not merely unsigned). Right-click → Open will not help. Use a release built with the fixed `release-build.sh` (1.1.2+), or build from source with `./install-app.sh`.
+**“Dirscope is damaged and can’t be opened”** is different — that means Gatekeeper rejected an **invalid** signature. **Open Anyway** will not repair a broken signature. Use a release built with the fixed `release-build.sh` (1.1.2+), or build from source with `./install-app.sh`.
 
 An **Apple Development** certificate (free/local) can sign Debug builds but **cannot** produce Gatekeeper-clean notarized releases. For local Xcode runs you can set `DEVELOPMENT_TEAM` to your team ID (for example `724GWF58D7`); distribution still needs Developer ID + notary credentials.
 
@@ -263,7 +280,7 @@ An **Apple Development** certificate (free/local) can sign Debug builds but **ca
 | Quick Look extension (local) | App Group entitlements (optional prefs sync) |
 | Open-source distribution | Smooth install for strangers with zero warnings |
 
-**Recommended path without a developer account:** build from source with `./install-app.sh`, or download the release and use Right-click → Open.
+**Recommended path without a developer account:** build from source with `./install-app.sh`, or download the release and follow [Open Dirscope the first time](#open-dirscope-the-first-time).
 
 ### Independence & inspiration
 
@@ -367,8 +384,8 @@ gh release create v1.0.0 dist/Dirscope-1.0.0.zip dist/Dirscope-1.0.0.dmg \
 
 | Problem | Fix |
 |---------|-----|
-| macOS won’t open the app | [Gatekeeper](#gatekeeper-ad-hoc-builds): Right-click → Open |
-| “Damaged and can’t be opened” | Invalid signature — use 1.1.2+ release or `./install-app.sh` (Right-click → Open won’t fix this) |
+| macOS won’t open the app | [Open Dirscope the first time](#open-dirscope-the-first-time): click **Done**, then **Privacy & Security → Open Anyway** |
+| “Damaged and can’t be opened” | Invalid signature — use 1.1.2+ release or `./install-app.sh`. **Open Anyway** does not repair a broken signature |
 | Default folder icon / size+count in Quick Look | Enable **Quick Look → Dirscope** (not only Login Items) → close panel → `qlmanage -r` → `killall Finder`. Confirm seal: `codesign --verify --deep --strict /Applications/Dirscope.app`. Confirm sandbox: `codesign -d --entitlements - /Applications/Dirscope.app/Contents/PlugIns/FolderPreviewExtension.appex` |
 | Two Dirscope entries in Login Items | Old LaunchAgent pointed at `Contents/MacOS/Dirscope` (exec icon). Turn that leftover **off**, keep the app icon entry, reinstall 1.1.2+ / `./install-app.sh` |
 | Extension failed during preview | `./install-app.sh` → `killall Finder` |
