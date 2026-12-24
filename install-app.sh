@@ -74,6 +74,10 @@ resign_app_bundle() {
   if [[ -d "${appex}" ]]; then
     codesign --force --options runtime --entitlements "${appex_entitlements}" --sign - "${appex}"
   fi
+  local helper="${app_path}/Contents/Helpers/Dirscope Helper.app"
+  if [[ -d "${helper}" ]]; then
+    codesign --force --options runtime --sign - "${helper}"
+  fi
   codesign --force --options runtime --sign - "${app_path}"
 }
 
@@ -109,6 +113,7 @@ if [[ ! -d "$SOURCE_APP" ]]; then
 fi
 
 bundle_7zz_into_app "${SOURCE_APP}"
+"$ROOT/scripts/embed-open-helper.sh" "${SOURCE_APP}"
 xattr -cr "${SOURCE_APP}" 2>/dev/null || true
 echo "Re-signing build products after bundling nested tools..."
 resign_app_bundle "${SOURCE_APP}"
@@ -158,8 +163,8 @@ LAUNCH_AGENT="${HOME}/Library/LaunchAgents/com.folderpreview.app.openhelper.plis
 if [[ -x "${HELPER_BIN}" ]]; then
   echo "Installing background archive-open helper..."
   mkdir -p "${HOME}/Library/LaunchAgents"
-  # Use /usr/bin/open -na so Login Items attribute the helper to Dirscope.app
-  # (raw Contents/MacOS/Dirscope shows as a duplicate "exec" entry).
+  # Launch the background-only helper bundle so the helper never appears in the Dock.
+  HELPER_APP="${DEST_APP}/Contents/Helpers/Dirscope Helper.app"
   cat > "${LAUNCH_AGENT}" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -171,7 +176,7 @@ if [[ -x "${HELPER_BIN}" ]]; then
   <array>
     <string>/usr/bin/open</string>
     <string>-na</string>
-    <string>${DEST_APP}</string>
+    <string>${HELPER_APP}</string>
     <string>--args</string>
     <string>-backgroundOpenHelper</string>
   </array>

@@ -119,7 +119,7 @@ The script runs these steps in order:
 6. **Install** to `/Applications/Dirscope.app`, clear xattrs, **re-sign again**, and fail the install if verification fails or the appex is unsandboxed
 7. **Sync legacy preferences** from `~/Library/Application Support/Dirscope/Preferences.plist` into the extension container (if present)
 8. **Register** `FolderPreviewExtension.appex` with PlugInKit, fail if the plugin is missing, and **reload Quick Look** (`qlmanage -r`)
-9. **Install LaunchAgent** `com.folderpreview.app.openhelper` → `open -na Dirscope.app --args -backgroundOpenHelper` at login
+9. **Install LaunchAgent** `com.folderpreview.app.openhelper` → `open -na "Dirscope.app/Contents/Helpers/Dirscope Helper.app" --args -backgroundOpenHelper` at login
 10. **Open the app** (skipped with `--no-open`)
 
 Fast iteration:
@@ -186,7 +186,7 @@ post Darwin notify  ──────────────► LaunchAgent wa
                                    NSWorkspace.open(staged file)
 ```
 
-**LaunchAgent:** `com.folderpreview.app.openhelper` — installed by `install-app.sh`, runs `/usr/bin/open -na /Applications/Dirscope.app --args -backgroundOpenHelper` at login (so Login Items show the app, not a raw exec).
+**LaunchAgent:** `com.folderpreview.app.openhelper` — installed by `install-app.sh` or the first app launch, runs `/usr/bin/open -na "/Applications/Dirscope.app/Contents/Helpers/Dirscope Helper.app" --args -backgroundOpenHelper` at login. The helper is background-only, so it does not add a second Dock icon.
 
 **Staging layout:**
 

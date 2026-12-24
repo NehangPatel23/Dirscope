@@ -93,6 +93,10 @@ resign_app_bundle() {
   if [[ -d "${appex}" ]]; then
     codesign --force --options runtime --entitlements "${appex_entitlements}" --sign "${sign_identity}" "${appex}"
   fi
+  local helper="${app_path}/Contents/Helpers/Dirscope Helper.app"
+  if [[ -d "${helper}" ]]; then
+    codesign --force --options runtime --sign "${sign_identity}" "${helper}"
+  fi
   codesign --force --options runtime --sign "${sign_identity}" "${app_path}"
 }
 
@@ -112,6 +116,28 @@ require_universal_binary() {
     echo "Release build failed: ${binary} is not universal (found: ${arches:-none})." >&2
     exit 1
   fi
+}
+
+require_background_helper() {
+  local app_path="$1"
+  local helper="${app_path}/Contents/Helpers/Dirscope Helper.app"
+  local helper_bin="${helper}/Contents/MacOS/Dirscope"
+  local helper_plist="${helper}/Contents/Info.plist"
+  if [[ ! -x "${helper_bin}" || ! -f "${helper_plist}" ]]; then
+    echo "Release build failed: background helper is missing from ${app_path}." >&2
+    exit 1
+  fi
+  if ! /usr/libexec/PlistBuddy -c 'Print :LSBackgroundOnly' "${helper_plist}" | grep -qx 'true'; then
+    echo "Release build failed: ${helper} is not marked LSBackgroundOnly." >&2
+    exit 1
+  fi
+  local helper_id
+  helper_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${helper_plist}")"
+  if [[ "${helper_id}" != "com.folderpreview.app.openhelper" ]]; then
+    echo "Release build failed: helper bundle id is ${helper_id}." >&2
+    exit 1
+  fi
+  require_universal_binary "${helper_bin}"
 }
 
 bundle_7zz_into_app() {
@@ -191,6 +217,7 @@ fi
 xattr -cr "${SOURCE_APP}" 2>/dev/null || true
 
 bundle_7zz_into_app "${SOURCE_APP}"
+"${ROOT}/scripts/embed-open-helper.sh" "${SOURCE_APP}"
 xattr -cr "${SOURCE_APP}" 2>/dev/null || true
 
 # Bundling 7zz after xcodebuild invalidates the seal — always re-sign (ad-hoc or Developer ID).
@@ -214,6 +241,7 @@ codesign --verify --deep --strict "${STAGED_APP}"
 require_appex_sandbox "${STAGED_APP}/Contents/PlugIns/FolderPreviewExtension.appex"
 require_universal_binary "${STAGED_APP}/Contents/MacOS/Dirscope"
 require_universal_binary "${STAGED_APP}/Contents/PlugIns/FolderPreviewExtension.appex/Contents/MacOS/FolderPreviewExtension"
+require_background_helper "${STAGED_APP}"
 if [[ -f "${STAGED_APP}/Contents/Resources/7zz" ]]; then
   require_universal_binary "${STAGED_APP}/Contents/Resources/7zz"
 fi
@@ -259,8 +287,8 @@ cat > "${DIST_DIR}/RELEASE-${VERSION}.md" <<EOF
 
 1. Download \`Dirscope-${VERSION}.zip\` (or the DMG if provided).
 2. Move \`Dirscope.app\` to \`/Applications\`.
-3. First open may show an unidentified-developer warning — **Right-click → Open**, or **Privacy & Security → Open Anyway**. If macOS says the app is **damaged**, that is a broken signature; use a newer release or build from source.
-4. Open Dirscope once. This registers the background helper used to open files from archives.
+3. If macOS blocks the first open, click **Done**, then **System Settings → Privacy & Security → Open Anyway**. If macOS says the app is **damaged**, that is a broken signature; use a newer release or build from source.
+4. Open Dirscope once. This registers the background helper used to open files from archives. The helper stays out of the Dock.
 5. Enable the Quick Look extension in **System Settings → General → Login Items & Extensions → Quick Look**.
 6. In Finder, select a folder and press **Space** or **⌘Y**.
 

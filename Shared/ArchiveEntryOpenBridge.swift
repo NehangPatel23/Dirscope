@@ -7,6 +7,8 @@ enum ArchiveEntryOpenBridge {
     static let backgroundHelperArgument = "-backgroundOpenHelper"
     static let registerLoginItemArgument = "-registerLoginItem"
     static let launchAgentLabel = "com.folderpreview.app.openhelper"
+    static let helperBundleIdentifier = "com.folderpreview.app.openhelper"
+    static let helperAppName = "Dirscope Helper.app"
 
     private static let darwinNotification = "com.dirscope.openStagedArchiveEntry" as CFString
     private static let hostBundleIdentifier = "com.folderpreview.app"
@@ -28,7 +30,9 @@ enum ArchiveEntryOpenBridge {
     }
 
     static func configureLaunchMode(arguments: [String] = CommandLine.arguments) {
-        isBackgroundOpenHelperMode = arguments.contains(backgroundHelperArgument)
+        let helperBundle = Bundle.main.bundleIdentifier == helperBundleIdentifier
+            || Bundle.main.bundleURL.lastPathComponent == helperAppName
+        isBackgroundOpenHelperMode = helperBundle || arguments.contains(backgroundHelperArgument)
     }
 
     /// Handle headless setup flags before SwiftUI starts. Returns true when the process should exit.
@@ -110,7 +114,7 @@ enum ArchiveEntryOpenBridge {
     @discardableResult
     static func reinstallBackgroundOpenHelper() -> Bool {
         guard !SharedPreferencesStore.isQuickLookExtension else { return false }
-        guard let appURL = resolvedHelperAppURL() else { return false }
+        guard resolvedHelperAppURL() != nil else { return false }
 
         let plistURL = launchAgentPlistURL
         do {
@@ -119,14 +123,19 @@ enum ArchiveEntryOpenBridge {
                 withIntermediateDirectories: true
             )
 
-            // Launch via `open -na` so Login Items attribute the helper to Dirscope.app
-            // instead of showing a duplicate raw "exec" entry for Contents/MacOS/Dirscope.
+            // Launch the background-only helper bundle. Opening a second copy of
+            // Dirscope.app makes Launch Services add another Dock icon.
+            guard let helperURL = resolvedBackgroundHelperAppURL(),
+                  !helperURL.path.contains("/AppTranslocation/") else {
+                launchBackgroundOpenHelper()
+                return false
+            }
             let plist: [String: Any] = [
                 "Label": launchAgentLabel,
                 "ProgramArguments": [
                     "/usr/bin/open",
                     "-na",
-                    appURL.path,
+                    helperURL.path,
                     "--args",
                     backgroundHelperArgument
                 ],
@@ -151,13 +160,13 @@ enum ArchiveEntryOpenBridge {
     }
 
     private static func launchAgentPointsAtCurrentApp() -> Bool {
-        guard let appURL = resolvedHelperAppURL(),
+        guard let helperURL = resolvedBackgroundHelperAppURL(),
               let data = try? Data(contentsOf: launchAgentPlistURL),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let arguments = plist["ProgramArguments"] as? [String] else {
             return false
         }
-        return arguments.contains(appURL.path)
+        return arguments.contains(helperURL.path)
     }
 
     static func isBackgroundHelperRunning() -> Bool {
@@ -170,14 +179,16 @@ enum ArchiveEntryOpenBridge {
     }
 
     private static func resolvedHelperAppURL() -> URL? {
+        let bundleURL = originalAppBundleURL()
+        if bundleURL.pathExtension == "app",
+           !bundleURL.path.contains("/AppTranslocation/"),
+           FileManager.default.fileExists(atPath: bundleURL.path) {
+            return bundleURL
+        }
+
         let installed = URL(fileURLWithPath: "/Applications/Dirscope.app")
         if FileManager.default.fileExists(atPath: installed.path) {
             return installed
-        }
-
-        let bundleURL = Bundle.main.bundleURL
-        if bundleURL.pathExtension == "app" {
-            return bundleURL
         }
 
         return NSWorkspace.shared.urlForApplication(withBundleIdentifier: hostBundleIdentifier)
@@ -317,31 +328,77 @@ enum ArchiveEntryOpenBridge {
     private static func wakeHostApp() {
         postDarwinNotification()
 
-        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: hostBundleIdentifier) else {
-            return
-        }
-
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = false
-        configuration.createsNewApplicationInstance = true
-        configuration.arguments = [backgroundHelperArgument]
-        NSWorkspace.shared.openApplication(at: appURL, configuration: configuration) { _, _ in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                postDarwinNotification()
-            }
+        launchBackgroundOpenHelper()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            postDarwinNotification()
         }
     }
 
     private static func launchBackgroundOpenHelper() {
-        guard let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: hostBundleIdentifier) else {
-            return
-        }
+        // Never open a second copy of Dirscope.app. That registers another Dock icon
+        // before the helper can hide itself.
+        guard let helperURL = resolvedBackgroundHelperAppURL() else { return }
 
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         configuration.createsNewApplicationInstance = true
         configuration.arguments = [backgroundHelperArgument]
-        NSWorkspace.shared.openApplication(at: appURL, configuration: configuration) { _, _ in }
+        NSWorkspace.shared.openApplication(at: helperURL, configuration: configuration) { _, _ in }
+    }
+
+    private static func resolvedBackgroundHelperAppURL() -> URL? {
+        var candidates: [URL] = []
+        let appURL = originalAppBundleURL()
+        if appURL.pathExtension == "app", !appURL.path.contains("/AppTranslocation/") {
+            candidates.append(appURL.appendingPathComponent("Contents/Helpers/\(helperAppName)"))
+        }
+        candidates.append(URL(fileURLWithPath: "/Applications/Dirscope.app/Contents/Helpers/\(helperAppName)"))
+
+        // A quarantined download can run from a temporary App Translocation copy.
+        // Prefer the real app path above so the LaunchAgent does not point at a
+        // folder that disappears. Use the temporary helper only for this launch.
+        let mainBundle = Bundle.main.bundleURL
+        if mainBundle.pathExtension == "app" {
+            candidates.append(mainBundle.appendingPathComponent("Contents/Helpers/\(helperAppName)"))
+            let parentApp = mainBundle.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            if parentApp.pathExtension == "app" {
+                candidates.append(parentApp.appendingPathComponent("Contents/Helpers/\(helperAppName)"))
+            }
+        }
+        if let stable = candidates.first(where: {
+            FileManager.default.fileExists(atPath: $0.path) && !$0.path.contains("/AppTranslocation/")
+        }) {
+            return stable
+        }
+        // Current launch only. The LaunchAgent writer rejects this temporary path.
+        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// Bundle path of Dirscope.app, including when this process is the nested helper
+    /// or macOS is running a quarantined copy from App Translocation.
+    private static func originalAppBundleURL() -> URL {
+        var bundleURL = Bundle.main.bundleURL
+        if bundleURL.lastPathComponent == helperAppName {
+            bundleURL = bundleURL
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+        }
+        return originalBundleURL(bundleURL)
+    }
+
+    private static func originalBundleURL(_ url: URL) -> URL {
+        guard url.path.contains("/AppTranslocation/") else { return url }
+        typealias OriginalPath = @convention(c) (CFURL, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
+        guard let security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+              let symbol = dlsym(security, "SecTranslocateCreateOriginalPathForURL") else {
+            return url
+        }
+        let function = unsafeBitCast(symbol, to: OriginalPath.self)
+        if let original = function(url as CFURL, nil)?.takeRetainedValue() {
+            return original as URL
+        }
+        return url
     }
 
     @discardableResult

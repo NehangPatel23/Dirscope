@@ -4,6 +4,7 @@ import SwiftUI
 @main
 struct FolderPreviewAppApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @State private var showsMenuBarExtra = true
 
     init() {
         PreviewSettings.registerDefaults()
@@ -11,6 +12,14 @@ struct FolderPreviewAppApp: App {
 
         if ArchiveEntryOpenBridge.handleEarlyLaunchArguments() {
             exit(0)
+        }
+
+        // The archive-open helper is a second copy of this app. Keep it out of
+        // the Dock and menu bar. Accessory is not enough: SwiftUI still shows a
+        // Dock icon for a helper that owns a window.
+        if ArchiveEntryOpenBridge.isBackgroundOpenHelperMode {
+            Self.hideBackgroundHelper()
+            _showsMenuBarExtra = State(initialValue: false)
         }
 
         ArchiveEntryOpenBridge.installHostOpenHandler()
@@ -43,13 +52,23 @@ struct FolderPreviewAppApp: App {
             }
         }
 
-        // Omitted in helper runs via `.accessory` activation policy (no menu-bar presence).
-        MenuBarExtra(AppBranding.name, systemImage: "scope") {
+        MenuBarExtra(
+            AppBranding.name,
+            systemImage: "scope",
+            isInserted: $showsMenuBarExtra
+        ) {
             if ArchiveEntryOpenBridge.isBackgroundOpenHelperMode {
                 EmptyView()
             } else {
                 DirscopeMenuBarExtra()
             }
+        }
+    }
+
+    static func hideBackgroundHelper() {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        for window in NSApplication.shared.windows {
+            window.orderOut(nil)
         }
     }
 }
@@ -59,20 +78,26 @@ private struct BackgroundHelperRootView: View {
         Color.clear
             .frame(width: 0, height: 0)
             .onAppear {
-                NSApp.setActivationPolicy(.accessory)
+                FolderPreviewAppApp.hideBackgroundHelper()
                 DispatchQueue.main.async {
-                    for window in NSApp.windows where window.canBecomeMain {
-                        window.orderOut(nil)
-                    }
+                    FolderPreviewAppApp.hideBackgroundHelper()
                 }
             }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        hideHelperIfNeeded()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if ArchiveEntryOpenBridge.isBackgroundOpenHelperMode {
-            NSApp.setActivationPolicy(.accessory)
+        hideHelperIfNeeded()
+        // SwiftUI can restore a Dock icon after the first window is created.
+        for delay in [0.05, 0.2, 0.6, 1.2] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.hideHelperIfNeeded()
+            }
         }
         ArchiveEntryOpenBridge.processPendingOpenOnLaunch()
         _ = ArchiveDMGMountBridge.processPendingMountIfNeeded()
@@ -82,7 +107,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        if !ArchiveEntryOpenBridge.isBackgroundOpenHelperMode {
+        if ArchiveEntryOpenBridge.isBackgroundOpenHelperMode {
+            hideHelperIfNeeded()
+        } else {
             ArchiveEntryOpenBridge.promoteToForegroundApp()
         }
         _ = ArchiveEntryOpenBridge.processPendingOpenIfNeeded()
@@ -106,5 +133,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for url in urls {
             ArchiveEntryOpenBridge.handleIncomingURL(url)
         }
+    }
+
+    private func hideHelperIfNeeded() {
+        guard ArchiveEntryOpenBridge.isBackgroundOpenHelperMode else { return }
+        FolderPreviewAppApp.hideBackgroundHelper()
     }
 }

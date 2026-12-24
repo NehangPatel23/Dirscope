@@ -239,7 +239,7 @@ cd dirscope
 ./install-app.sh
 ```
 
-`install-app.sh` builds, installs to `/Applications`, **re-signs and verifies** the app seal after bundling `7zz`, registers the Quick Look appex, reloads Quick Look, and installs the LaunchAgent via `open -na Dirscope.app` (so Login Items show the app icon, not a raw exec).
+`install-app.sh` builds, installs to `/Applications`, **re-signs and verifies** the app seal after bundling `7zz` and the background helper, registers the Quick Look appex, reloads Quick Look, and installs the LaunchAgent for `Dirscope Helper.app` (so the helper stays out of the Dock).
 
 ```bash
 ./install-app.sh --no-open --skip-icons   # rebuild without opening app or regenerating icons
@@ -393,7 +393,8 @@ gh release create v1.0.0 dist/Dirscope-1.0.0.zip dist/Dirscope-1.0.0.dmg \
 | Arrow keys don’t move the list | Use the footer **up / down** chevrons (Finder keeps arrow keys in Quick Look) |
 | Image shows a generic PNG icon | File may still be in iCloud; wait for download or check network, then select again |
 | Archive list empty | Rebuild; ensure archive is readable |
-| Archive open does nothing | `./install-app.sh`; check **Behaviors → Archive file opens**; `pgrep -fl backgroundOpenHelper` |
+| Archive open does nothing | Open Dirscope once, or run `./install-app.sh`; check **Behaviors → Archive file opens**; `pgrep -fl backgroundOpenHelper` |
+| Two Dirscope icons in the Dock | Quit Dirscope and install 1.1.5 or later. The archive helper is a background app and should not add a second Dock icon |
 | Settings not updating | Close and reopen Quick Look |
 | Codesign “resource fork… detritus” | `xattr -cr DerivedData` then rebuild (`install-app.sh` clears this automatically) |
 | Extension missing in Settings | Reinstall; verify `Dirscope.app/Contents/PlugIns/FolderPreviewExtension.appex` |
