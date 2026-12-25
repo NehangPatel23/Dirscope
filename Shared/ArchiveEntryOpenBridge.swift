@@ -14,6 +14,7 @@ enum ArchiveEntryOpenBridge {
     private static let hostBundleIdentifier = "com.folderpreview.app"
     private static let pendingRequestFileName = "PendingOpen.plist"
     private static let backgroundHelperPIDFileName = "BackgroundHelper.pid"
+    private static let backgroundHelperBuildFileName = "BackgroundHelper.build"
 
     private(set) static var isBackgroundOpenHelperMode = false
 
@@ -23,6 +24,10 @@ enum ArchiveEntryOpenBridge {
 
     private static var backgroundHelperPIDURL: URL {
         SharedPreferencesStore.preferencesDirectory.appendingPathComponent(backgroundHelperPIDFileName)
+    }
+
+    private static var backgroundHelperBuildURL: URL {
+        SharedPreferencesStore.preferencesDirectory.appendingPathComponent(backgroundHelperBuildFileName)
     }
 
     static var stagingDirectory: URL {
@@ -41,6 +46,12 @@ enum ArchiveEntryOpenBridge {
 
         if CommandLine.arguments.contains(registerLoginItemArgument) {
             ensureBackgroundOpenHelperInstalled()
+            // Starting the helper is asynchronous. Exiting right away can
+            // drop the request, so wait until the helper reports in.
+            let deadline = Date().addingTimeInterval(3)
+            while !isBackgroundHelperProcessRunning(), Date() < deadline {
+                usleep(100_000)
+            }
             return true
         }
 
@@ -83,11 +94,61 @@ enum ArchiveEntryOpenBridge {
     static func ensureBackgroundOpenHelperInstalled() {
         guard !SharedPreferencesStore.isQuickLookExtension else { return }
         guard !isBackgroundOpenHelperMode else { return }
+        stopOutdatedBackgroundHelper()
         if launchAgentPointsAtCurrentApp() {
             startBackgroundOpenHelperIfNeeded()
         } else {
             _ = reinstallBackgroundOpenHelper()
         }
+    }
+
+    /// After an update, the helper from the previous version keeps running
+    /// until logout, and a new helper exits while an old one is alive. Stop
+    /// the old one so the updated helper can start now.
+    private static func stopOutdatedBackgroundHelper() {
+        guard let data = try? Data(contentsOf: backgroundHelperPIDURL),
+              let pidString = String(data: data, encoding: .utf8),
+              let pid = Int32(pidString.trimmingCharacters(in: .whitespacesAndNewlines)),
+              pid > 0, pid != ProcessInfo.processInfo.processIdentifier,
+              kill(pid, 0) == 0 else {
+            return
+        }
+        guard let helperURL = resolvedBackgroundHelperAppURL(),
+              let expected = helperBuildToken(forHelperApp: helperURL) else {
+            return
+        }
+        let running = (try? String(contentsOf: backgroundHelperBuildURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard running != expected else { return }
+        // Only ever signal a process that really is the Dirscope helper.
+        guard executablePath(ofPID: pid)?.contains("/\(helperAppName)/") == true else { return }
+
+        kill(pid, SIGTERM)
+        for _ in 0..<20 where kill(pid, 0) == 0 {
+            usleep(50_000)
+        }
+        if kill(pid, 0) == 0 {
+            kill(pid, SIGKILL)
+            usleep(100_000)
+        }
+        clearBackgroundHelperPID()
+    }
+
+    /// Identifies one build of the helper by its executable's size and date.
+    private static func helperBuildToken(forHelperApp helperURL: URL) -> String? {
+        let executable = helperURL.appendingPathComponent("Contents/MacOS/Dirscope")
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: executable.path),
+              let size = attributes[.size] as? NSNumber,
+              let modified = attributes[.modificationDate] as? Date else {
+            return nil
+        }
+        return "\(size.int64Value)-\(Int(modified.timeIntervalSince1970))"
+    }
+
+    private static func executablePath(ofPID pid: Int32) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return String(cString: buffer)
     }
 
     static func startBackgroundOpenHelperIfNeeded() {
@@ -176,6 +237,12 @@ enum ArchiveEntryOpenBridge {
     static var launchAgentPlistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/LaunchAgents/\(launchAgentLabel).plist")
+    }
+
+    /// Where Dirscope.app is installed, including when this process is the
+    /// nested helper. People do not always install to /Applications.
+    static func hostAppURL() -> URL? {
+        resolvedHelperAppURL()
     }
 
     private static func resolvedHelperAppURL() -> URL? {
@@ -409,6 +476,15 @@ enum ArchiveEntryOpenBridge {
 
         let pid = ProcessInfo.processInfo.processIdentifier
         try? "\(pid)".write(to: backgroundHelperPIDURL, atomically: true, encoding: .utf8)
+        // Record which build this helper is, so an updated app can replace it.
+        let helperApp = Bundle.main.bundleURL.lastPathComponent == helperAppName
+            ? Bundle.main.bundleURL
+            : resolvedBackgroundHelperAppURL()
+        if let helperApp, let token = helperBuildToken(forHelperApp: helperApp) {
+            try? token.write(to: backgroundHelperBuildURL, atomically: true, encoding: .utf8)
+        } else {
+            try? FileManager.default.removeItem(at: backgroundHelperBuildURL)
+        }
         return true
     }
 

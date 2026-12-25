@@ -305,5 +305,20 @@ This build runs on Apple silicon and Intel Macs with macOS 13 or later.
 After installing, \`install-app.sh\` or the first app launch registers \`com.folderpreview.app.openhelper\`. Check **Behaviors** in Dirscope settings if archive open stops working.
 EOF
 
+# Keep a single on-disk Dirscope. The build and staging copies otherwise show up
+# in Finder and Spotlight, and Quick Look can load their extension instead of
+# the installed one. Set KEEP_RELEASE_STAGE=1 to inspect the staged app.
+if [[ -z "${KEEP_RELEASE_STAGE:-}" ]]; then
+  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  for leftover in "${STAGED_APP}" "${SOURCE_APP}"; do
+    if [[ -d "${leftover}" ]]; then
+      /usr/bin/pluginkit -r "${leftover}/Contents/PlugIns/FolderPreviewExtension.appex" >/dev/null 2>&1 || true
+      "${LSREGISTER}" -u "${leftover}" >/dev/null 2>&1 || true
+      rm -rf "${leftover}"
+    fi
+  done
+  /usr/bin/pluginkit -r "${BUILD_DIR}/FolderPreviewExtension.appex" >/dev/null 2>&1 || true
+fi
+
 echo "Artifacts written to ${DIST_DIR}:"
 ls -1 "${DIST_DIR}"

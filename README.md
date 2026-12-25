@@ -103,7 +103,7 @@ flowchart LR
 
 Default visible columns: **Name**, **Modified**, **Size**, **Type**. Column presets (**Default**, **Photos**, **Code**, **All**) are in **Appearance** settings.
 
-**Filtering** — footer-adjacent toolbar in Quick Look: search field (**Name** or **Content**), **kind** popup (All / Images / Code / Documents / Media / Large), and expandable folder tree. Breadcrumb segments in the footer are **clickable** for navigation (list tree or icon drill-down).
+**Filtering** — footer-adjacent toolbar in Quick Look: search field (**Name** or **Contents**), **kind** popup (All / Images / Code / Documents / Media / Large), and expandable folder tree. Click the search field, then type. Finder keeps the keyboard while Quick Look is open, so the Dirscope app supplies the field you type in; it starts in the background when you open a preview and needs no extra permission. Breadcrumb segments in the footer are **clickable** for navigation (list tree or icon drill-down).
 
 **iCloud** — placeholders in lists; the inspect pane coordinates download before image, media, or text preview when files are still dataless.
 
@@ -304,6 +304,7 @@ Dirscope runs locally. It does not upload folder contents or analytics to any se
 - Complex HTML in archives may need a browser for scripts/CSS; network loads are blocked in the formatted WebKit pane
 - Office layout preview uses system Quick Look when available; extracted text remains the fallback; legacy `.doc` / `.xls` / `.ppt` depend on system QL
 - Finder can still intercept some keys; Dirscope also supports **j/k**, expand/collapse, and footer nav chevrons
+- Typing in the search field works in Finder's Quick Look panel and needs the Dirscope app running. The background helper starts it when a preview opens, so its Dock icon appears while you search. Other apps that show Quick Look previews may not offer the typing field
 - Source text prefers a live text view with Copy; a canvas fallback is used if Quick Look fails to composite glyphs
 - `.dmg` listing depends on bundled `7zz`; otherwise open/mount in Finder
 - App Group entitlements are not used; prefs sync via explicit container path
@@ -333,12 +334,13 @@ Dirscope runs locally. It does not upload folder contents or analytics to any se
 | Open from archive | Double-click, **Return**, or footer **Open with Dirscope…** |
 | Export diagnostics | **About** or **Behaviors → Support → Export Diagnostics…** |
 | Toggle columns | Right-click column header |
+| Search by name | Click the search field above the list, then type |
 | Filter / smart kind | Search field + kind popup above the list |
 | Saved smart views | Appearance → Views, or Views popup in Quick Look |
 | Find duplicates | Selection actions → **Find Duplicates** (disk folders) |
 | Copy SHA-256 | Selection actions / context menu |
 | Compress to Zip… | Selection actions → save panel (host helper builds zip) |
-| Content search | Filter mode **Content** (disk folders only) |
+| Contents search | Filter mode **Contents** (disk folders only) |
 | Breadcrumb navigate | Click a footer path segment |
 | Change settings | Dirscope app sidebar or **⌘,** |
 
@@ -391,9 +393,11 @@ gh release create v1.0.0 dist/Dirscope-1.0.0.zip dist/Dirscope-1.0.0.dmg \
 | Extension failed during preview | `./install-app.sh` → `killall Finder` |
 | Blank source / code pane after install | Close Quick Look completely and press Space again so the new extension loads |
 | Arrow keys don’t move the list | Use the footer **up / down** chevrons (Finder keeps arrow keys in Quick Look) |
+| Typing a letter previews a Desktop item instead of searching | Click the search field, then type. Dirscope places its own search field over the preview so typing does not need **System & App Protection Override**. If an older build asked for that permission, you can turn Dirscope off there |
 | Image shows a generic PNG icon | File may still be in iCloud; wait for download or check network, then select again |
 | Archive list empty | Rebuild; ensure archive is readable |
 | Archive open does nothing | Open Dirscope once, or run `./install-app.sh`; check **Behaviors → Archive file opens**; `pgrep -fl backgroundOpenHelper` |
+| Search field does not take typing | Open Dirscope once so the background helper is registered, then reopen the preview and click the search field. Check **Behaviors → Archive file opens** shows the helper running |
 | Two Dirscope icons in the Dock | Quit Dirscope and install 1.1.5 or later. The archive helper is a background app and should not add a second Dock icon |
 | Settings not updating | Close and reopen Quick Look |
 | Codesign “resource fork… detritus” | `xattr -cr DerivedData` then rebuild (`install-app.sh` clears this automatically) |

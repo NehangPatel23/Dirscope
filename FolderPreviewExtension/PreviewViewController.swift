@@ -2,7 +2,7 @@ import AppKit
 import QuickLookUI
 import UniformTypeIdentifiers
 
-final class PreviewViewController: NSViewController, QLPreviewingController, QLPreviewPanelDelegate {
+final class PreviewViewController: NSViewController, QLPreviewingController, QLPreviewPanelDelegate, NSSearchFieldDelegate {
     private let tableView = FolderContentsTableView()
     private let collectionView = FolderContentsCollectionView()
     private let previewPane = FilePreviewPaneView()
@@ -13,12 +13,13 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     private var dividerDragStartWidth: CGFloat = 0
     private var isDraggingDivider = false
     private var lastLaidOutPanelWidth: CGFloat = 0
-    private let filterBar = NSView()
+    private let filterBar = PreviewFilterBarView()
     private let filterBarHairline = NSBox()
+    private let columnHeader = PreviewDetachedColumnHeaderView()
     private let footerView = PreviewFooterView()
     private let emptyStateView = EmptyStateView()
-    private let filterField = NSSearchField()
-    private let filterModeControl = NSSegmentedControl(labels: ["Name", "Content"], trackingMode: .selectOne, target: nil, action: nil)
+    private let filterField = PreviewSearchField()
+    private let filterModeControl = NSSegmentedControl(labels: ["Name", "Contents"], trackingMode: .selectOne, target: nil, action: nil)
     private let filterKindPopup = NSPopUpButton()
     private let filterTagPopup = NSPopUpButton()
     private let smartViewsPopup = NSPopUpButton()
@@ -41,13 +42,12 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     private let gitStatusIndex = GitStatusIndex()
     private let contentSearchRunner = ContentSearchRunner()
     private var isShowingContentSearchResults = false
-    private var typeAheadBuffer = ""
-    private var typeAheadLastTimestamp: TimeInterval = 0
-    private var typeAheadAnchorRow = 0
     private var settingsDarwinObserver: UnsafeMutableRawPointer?
     private var isApplyingSettingsChange = false
     private var archiveDoubleClickMonitor: Any?
     private var keyMonitor: Any?
+    private var searchKeyObserver: UnsafeMutableRawPointer?
+    private var searchKeyHeartbeat: Timer?
     private var lastHandledArrow: (time: TimeInterval, keyCode: UInt16)?
     private var listingGeneration = 0
     private var dimensionBackfillGeneration = 0
@@ -77,6 +77,8 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             guard let self else { return }
             PreviewTheme.refreshSurfaceBackground(on: self.view)
             PreviewTheme.refreshChromeBackground(on: self.filterBar)
+            self.filterBar.needsDisplay = true
+            self.columnHeader.needsDisplay = true
             PreviewTheme.applyHairline(self.filterBarHairline)
             self.paneSeparator.needsDisplay = true
             self.previewPane.refreshAppearance()
@@ -100,6 +102,11 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
 
         settingsDarwinObserver = SharedPreferencesStore.addDarwinObserver { [weak self] in
             self?.sharedSettingsDidChange()
+        }
+
+        searchKeyObserver = PreviewSearchKeyBridge.addObserver { [weak self] in
+            self?.applyForwardedSearchKeys()
+            self?.applyHostSearchQuery()
         }
 
         dmgMountObserver = ArchiveDMGMountBridge.addResultObserver { [weak self] in
@@ -176,6 +183,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
 
         rootItems = items
         resetFiltersForNewPreview()
+        updateContentSearchAvailability()
         applySettings(reloadColumns: false)
         tableView.setRootItems(items)
         collectionView.items = items
@@ -200,6 +208,8 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         scheduleDimensionBackfillIfNeeded(items: items, listingGeneration: generation)
         scheduleFolderSizeRollupIfNeeded(items: items, listingGeneration: generation)
         startFolderWatcherIfNeeded(for: url, archive: archive)
+        beginSearchKeyForwarding()
+        publishSearchFieldFrame()
     }
 
     private static func isTrashURL(_ url: URL) -> Bool {
@@ -241,8 +251,8 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
                 } else {
                     self.tableView.setRootItems(sorted)
                     self.collectionView.items = sorted
-                    self.tableView.setNameFilter(self.filterField.stringValue)
-                    self.collectionView.setNameFilter(self.filterField.stringValue)
+                    self.tableView.setNameFilter(self.currentFilterQuery())
+                    self.collectionView.setNameFilter(self.currentFilterQuery())
                     self.applySmartFilterToViews()
                 }
                 self.refreshTagFilterPopup(from: sorted)
@@ -327,6 +337,14 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         updateArchivePanelControl()
         installKeyMonitor()
         focusFileList()
+        beginSearchKeyForwarding()
+        publishSearchFieldFrame()
+        observePreviewWindowClose()
+    }
+
+    override func viewDidDisappear() {
+        super.viewDidDisappear()
+        endSearchKeyForwarding()
     }
 
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
@@ -394,14 +412,6 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             return false
         }
         let shiftHeld = flags.contains(.shift)
-        if view.window?.firstResponder === filterField
-            || view.window?.firstResponder is NSText
-            || (view.window?.firstResponder as? NSTextView)?.isEditable == true {
-            return false
-        }
-        if let textView = view.window?.firstResponder as? NSTextView, textView.isEditable {
-            return false
-        }
         if previewPane.isHandlingMediaInteraction(for: view.window?.firstResponder) {
             return false
         }
@@ -411,12 +421,19 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             return false
         }
 
-        let keyCode = event.keyCode
-        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
-
-        if !shiftHeld, handleTypeAhead(characters: event.charactersIgnoringModifiers, timestamp: event.timestamp) {
+        if captureSearchTyping(event) {
             return true
         }
+
+        if isEditingFilterField() {
+            return false
+        }
+        if let textView = view.window?.firstResponder as? NSTextView, textView.isEditable {
+            return false
+        }
+
+        let keyCode = event.keyCode
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
         if lastHandledArrow?.time == event.timestamp, lastHandledArrow?.keyCode == keyCode {
             return true
@@ -516,61 +533,169 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         return true
     }
 
-    private func handleTypeAhead(characters: String?, timestamp: TimeInterval) -> Bool {
-        guard let characters, characters.count == 1 else { return false }
-        let scalar = characters.unicodeScalars.first!
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._- "))
-        guard allowed.contains(scalar) else { return false }
-
-        if timestamp - typeAheadLastTimestamp > 0.8 {
-            typeAheadBuffer = ""
-            typeAheadAnchorRow = currentListRow()
+    /// Letter keys go into the search field. List type-ahead was selecting the
+    /// first matching Desktop/folder item and previewing it instead of searching.
+    private func captureSearchTyping(_ event: NSEvent) -> Bool {
+        if event.keyCode == 53, !filterField.displayedQuery.isEmpty {
+            filterField.stringValue = ""
+            filterField.refreshQueryDisplay()
+            PreviewSearchKeyBridge.setHostQuery("")
+            lastHostQueryGeneration = PreviewSearchKeyBridge.hostQueryGeneration()
+            applyActiveFilterQuery()
+            focusFileList()
+            return true
         }
-        typeAheadLastTimestamp = timestamp
-        typeAheadBuffer += characters.lowercased()
-        return jumpToTypeAheadMatch()
+        guard shouldCaptureSearchKey(event) else { return false }
+        applySearchKey(event)
+        return true
     }
 
-    private func currentListRow() -> Int {
-        if tableScrollView.isHidden {
-            return collectionView.typeAheadSelectedIndex ?? 0
-        }
-        let row = tableView.selectedRow
-        return row >= 0 ? row : 0
-    }
-
-    private func jumpToTypeAheadMatch() -> Bool {
-        let prefix = typeAheadBuffer
-        guard !prefix.isEmpty else { return false }
-
-        if tableScrollView.isHidden {
-            let names = collectionView.displayedItemNames
-            guard !names.isEmpty else { return false }
-            let start = (typeAheadAnchorRow + 1) % names.count
-            for offset in 0..<names.count {
-                let index = (start + offset) % names.count
-                if names[index].lowercased().hasPrefix(prefix) {
-                    collectionView.selectItem(at: index)
-                    typeAheadAnchorRow = index
-                    return true
-                }
-            }
+    private func shouldCaptureSearchKey(_ event: NSEvent) -> Bool {
+        if [36, 48, 53, 76, 115, 116, 117, 119, 121, 123, 124, 125, 126].contains(event.keyCode) {
             return false
         }
+        if event.keyCode == 51 {
+            return !filterField.displayedQuery.isEmpty || isEditingFilterField()
+        }
+        guard let characters = event.characters, characters.count == 1,
+              let scalar = characters.unicodeScalars.first else { return false }
+        if CharacterSet.controlCharacters.contains(scalar) { return false }
+        if scalar.value >= 0xF700 && scalar.value <= 0xF8FF { return false }
+        if characters == " " {
+            return isEditingFilterField() || !filterField.displayedQuery.isEmpty
+        }
+        if characters == "[" || characters == "]" {
+            return isEditingFilterField() || !filterField.displayedQuery.isEmpty
+        }
+        return true
+    }
 
-        let rows = tableView.displayedRowNames
-        guard !rows.isEmpty else { return false }
-        let start = (typeAheadAnchorRow + 1) % rows.count
-        for offset in 0..<rows.count {
-            let index = (start + offset) % rows.count
-            if rows[index].lowercased().hasPrefix(prefix) {
-                tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-                tableView.scrollRowToVisible(index)
-                typeAheadAnchorRow = index
-                return true
+    private func applySearchKey(_ event: NSEvent) {
+        var query = filterField.displayedQuery
+        if event.keyCode == 51 {
+            if !query.isEmpty { query.removeLast() }
+        } else if let characters = event.characters, !characters.isEmpty {
+            query += characters
+        }
+        view.window?.makeFirstResponder(filterField)
+        filterField.stringValue = query
+        if let editor = filterField.currentEditor() {
+            editor.string = query
+            if let textView = editor as? NSTextView {
+                let end = (query as NSString).length
+                textView.setSelectedRange(NSRange(location: end, length: 0))
             }
         }
-        return false
+        filterField.refreshQueryDisplay()
+        PreviewSearchKeyBridge.heartbeat(hasQuery: !query.isEmpty)
+        filterFieldChanged()
+    }
+
+    private func beginSearchKeyForwarding() {
+        PreviewSearchKeyBridge.setPreviewActive(true, hasQuery: !currentFilterQuery().isEmpty)
+        searchKeyHeartbeat?.invalidate()
+        searchKeyHeartbeat = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            guard self.view.window?.isVisible == true else {
+                self.endSearchKeyForwarding()
+                return
+            }
+            PreviewSearchKeyBridge.heartbeat(hasQuery: !self.currentFilterQuery().isEmpty)
+            self.publishSearchFieldFrame()
+            self.applyHostSearchQuery()
+        }
+        applyForwardedSearchKeys()
+        applyHostSearchQuery()
+    }
+
+    private func observePreviewWindowClose() {
+        guard let window = view.window else { return }
+        NotificationCenter.default.removeObserver(self, name: NSWindow.willCloseNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(previewWindowWillClose(_:)),
+            name: NSWindow.willCloseNotification,
+            object: window
+        )
+    }
+
+    @objc private func previewWindowWillClose(_ notification: Notification) {
+        endSearchKeyForwarding()
+    }
+
+    private func endSearchKeyForwarding() {
+        searchKeyHeartbeat?.invalidate()
+        searchKeyHeartbeat = nil
+        PreviewSearchKeyBridge.publishSearchFieldFrame(nil)
+        PreviewSearchKeyBridge.setPreviewActive(false, hasQuery: false)
+    }
+
+    private var lastHostQueryGeneration = -1
+    private var isApplyingHostQuery = false
+
+    private func applyHostSearchQuery() {
+        let generation = PreviewSearchKeyBridge.hostQueryGeneration()
+        guard generation != lastHostQueryGeneration else { return }
+        lastHostQueryGeneration = generation
+        let query = PreviewSearchKeyBridge.hostQuery()
+        // Ending editing can send the field's action with its old text. That
+        // must not be shared back as if it had just been typed here.
+        isApplyingHostQuery = true
+        defer { isApplyingHostQuery = false }
+        if filterField.currentEditor() != nil {
+            view.window?.makeFirstResponder(nil)
+        }
+        filterField.stringValue = query
+        filterField.refreshQueryDisplay()
+        PreviewSearchKeyBridge.heartbeat(hasQuery: !query.isEmpty)
+        applyActiveFilterQuery()
+    }
+
+    /// The Quick Look field cannot own typing, so the host search field is the
+    /// source of truth while a preview is open.
+    private func currentFilterQuery() -> String {
+        if PreviewSearchKeyBridge.isPreviewActive() {
+            return PreviewSearchKeyBridge.hostQuery()
+        }
+        return filterField.displayedQuery
+    }
+
+    private func publishSearchFieldFrame() {
+        guard let window = filterField.window, filterField.bounds.width > 8 else {
+            PreviewSearchKeyBridge.publishSearchFieldFrame(nil)
+            return
+        }
+        let rectInWindow = filterField.convert(filterField.bounds, to: nil)
+        PreviewSearchKeyBridge.publishSearchFieldFrame(window.convertToScreen(rectInWindow))
+    }
+
+    private func applyForwardedSearchKeys() {
+        for event in PreviewSearchKeyBridge.dequeueAll() {
+            applyForwardedSearchKey(event)
+        }
+    }
+
+    private func applyForwardedSearchKey(_ event: PreviewSearchKeyBridge.KeyEvent) {
+        if event.keyCode == 53 {
+            filterField.stringValue = ""
+            filterField.refreshQueryDisplay()
+            applyActiveFilterQuery()
+            PreviewSearchKeyBridge.heartbeat(hasQuery: false)
+            return
+        }
+
+        var query = filterField.displayedQuery
+        if event.keyCode == 51 {
+            if !query.isEmpty { query.removeLast() }
+        } else if !event.characters.isEmpty {
+            query += event.characters
+        } else {
+            return
+        }
+        filterField.stringValue = query
+        filterField.refreshQueryDisplay()
+        PreviewSearchKeyBridge.heartbeat(hasQuery: !query.isEmpty)
+        filterFieldChanged()
     }
 
     private func focusFileList() {
@@ -665,23 +790,28 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         emptyStateView.translatesAutoresizingMaskIntoConstraints = false
 
         filterField.translatesAutoresizingMaskIntoConstraints = false
-        filterField.placeholderString = "Search files"
+        filterField.placeholderString = "Search names"
+        filterField.toolTip = "Search names, or switch to Contents to search inside files"
         filterField.sendsSearchStringImmediately = true
         filterField.sendsWholeSearchString = false
         filterField.target = self
         filterField.action = #selector(filterFieldChanged)
+        filterField.delegate = self
         filterField.font = .systemFont(ofSize: 13)
         filterField.controlSize = .regular
+        filterField.focusRingType = .default
 
         filterModeControl.translatesAutoresizingMaskIntoConstraints = false
         filterModeControl.segmentCount = 2
         filterModeControl.setLabel("Name", forSegment: 0)
-        filterModeControl.setLabel("Content", forSegment: 1)
+        filterModeControl.setLabel("Contents", forSegment: 1)
         filterModeControl.selectedSegment = 0
         filterModeControl.segmentStyle = .rounded
         filterModeControl.controlSize = .regular
         filterModeControl.target = self
         filterModeControl.action = #selector(filterModeChanged)
+        filterModeControl.setToolTip("Filter by file name", forSegment: 0)
+        filterModeControl.setToolTip("Search inside file contents", forSegment: 1)
 
         filterKindPopup.translatesAutoresizingMaskIntoConstraints = false
         filterKindPopup.controlSize = .regular
@@ -742,7 +872,21 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             self?.handlePathSegmentActivated(index: index)
         }
 
+        tableView.onSearchTyping = { [weak self] event in
+            self?.handleNavigationKey(event) ?? false
+        }
+        collectionView.onSearchTyping = { [weak self] event in
+            self?.handleNavigationKey(event) ?? false
+        }
         tableView.onSortColumn = { [weak self] column in
+            self?.handleSort(column)
+        }
+        tableView.onColumnLayoutChanged = { [weak self] in
+            self?.columnHeader.reloadFromTable()
+        }
+        columnHeader.tableView = tableView
+        columnHeader.columnMenuProvider = { [weak self] in self?.tableView.columnMenu() }
+        columnHeader.onSortColumn = { [weak self] column in
             self?.handleSort(column)
         }
         tableView.onRowCountChanged = { [weak self] _ in
@@ -810,6 +954,8 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         filterBar.addSubview(smartViewsPopup)
         filterBar.addSubview(filterField)
         view.addSubview(filterBarHairline)
+        columnHeader.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(columnHeader)
         view.addSubview(tableScrollView)
         view.addSubview(collectionView)
         view.addSubview(paneSeparator)
@@ -817,8 +963,14 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         view.addSubview(paneSeparator, positioned: .above, relativeTo: previewPane)
         view.addSubview(footerView)
         view.addSubview(emptyStateView)
+        // Keep chrome above the list so scrolled rows cannot paint through the toolbar.
+        view.addSubview(filterBar, positioned: .above, relativeTo: nil)
+        view.addSubview(filterBarHairline, positioned: .above, relativeTo: filterBar)
+        view.addSubview(columnHeader, positioned: .above, relativeTo: tableScrollView)
+        view.addSubview(footerView, positioned: .above, relativeTo: nil)
+        view.addSubview(paneSeparator, positioned: .above, relativeTo: previewPane)
 
-        let listTop = tableScrollView.topAnchor.constraint(equalTo: filterBarHairline.bottomAnchor)
+        let listTop = tableScrollView.topAnchor.constraint(equalTo: columnHeader.bottomAnchor)
         let collectionTop = collectionView.topAnchor.constraint(equalTo: filterBarHairline.bottomAnchor)
         listTopConstraint = listTop
         collectionTopConstraint = collectionTop
@@ -831,7 +983,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
 
             filterModeControl.centerYAnchor.constraint(equalTo: filterBar.centerYAnchor),
             filterModeControl.leadingAnchor.constraint(equalTo: filterBar.leadingAnchor, constant: 16),
-            filterModeControl.widthAnchor.constraint(equalToConstant: 128),
+            filterModeControl.widthAnchor.constraint(equalToConstant: 148),
 
             filterKindPopup.centerYAnchor.constraint(equalTo: filterBar.centerYAnchor),
             filterKindPopup.leadingAnchor.constraint(equalTo: filterModeControl.trailingAnchor, constant: 8),
@@ -855,6 +1007,11 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             filterBarHairline.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             filterBarHairline.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             filterBarHairline.heightAnchor.constraint(equalToConstant: 1),
+
+            columnHeader.topAnchor.constraint(equalTo: filterBarHairline.bottomAnchor),
+            columnHeader.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            columnHeader.trailingAnchor.constraint(equalTo: paneSeparator.leadingAnchor),
+            columnHeader.heightAnchor.constraint(equalToConstant: 28),
 
             listTop,
             tableScrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
@@ -897,6 +1054,13 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             name: NSView.frameDidChangeNotification,
             object: tableScrollView.contentView
         )
+        tableScrollView.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(listDidScroll),
+            name: NSView.boundsDidChangeNotification,
+            object: tableScrollView.contentView
+        )
 
     }
 
@@ -913,11 +1077,23 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         }
         syncTableScrollerInsets()
         syncTableDocumentFrame()
+        publishSearchFieldFrame()
     }
 
     @objc private func scrollViewDidResize() {
         syncTableScrollerInsets()
         syncTableDocumentFrame()
+        refreshChromeAfterScroll()
+    }
+
+    @objc private func listDidScroll() {
+        refreshChromeAfterScroll()
+    }
+
+    private func refreshChromeAfterScroll() {
+        PreviewTheme.refreshChromeBackground(on: filterBar)
+        filterBar.needsDisplay = true
+        columnHeader.reloadFromTable()
     }
 
     @objc private func sharedSettingsDidChange() {
@@ -950,8 +1126,8 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
                     self.isShowingContentSearchResults = false
                     self.tableView.setRootItems(sorted)
                     self.collectionView.items = sorted
-                    self.tableView.setNameFilter(self.filterField.stringValue)
-                    self.collectionView.setNameFilter(self.filterField.stringValue)
+                    self.tableView.setNameFilter(self.currentFilterQuery())
+                    self.collectionView.setNameFilter(self.currentFilterQuery())
                     self.applySmartFilterToViews()
                 }
                 self.refreshTagFilterPopup(from: sorted)
@@ -982,8 +1158,8 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     private func syncTableScrollerInsets() {
         guard tableScrollView != nil, !tableScrollView.isHidden else { return }
         tableView.layoutSubtreeIfNeeded()
-        let headerHeight = tableView.headerView?.frame.height ?? 0
-        tableScrollView.scrollerInsets = NSEdgeInsets(top: headerHeight, left: 0, bottom: 0, right: 0)
+        tableScrollView.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+        columnHeader.reloadFromTable()
     }
 
     private static let tableBottomScrollPadding: CGFloat = 16
@@ -1003,11 +1179,12 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
             let lastRowMaxY = tableView.rect(ofRow: rows - 1).maxY
             contentHeight = lastRowMaxY + bottomPadding
         } else {
-            contentHeight = (tableView.headerView?.frame.height ?? 24) + bottomPadding
+            contentHeight = bottomPadding
         }
 
         tableView.frame.size.height = max(contentHeight, clipSize.height)
         tableView.needsDisplay = true
+        columnHeader.reloadFromTable()
     }
 
     private func applySettings(reloadColumns: Bool = false) {
@@ -1084,7 +1261,12 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     private func refreshFooter() {
         guard let currentURL else { return }
         let visible = tableView.visibleItemsForSummary()
-        let summaryItems = visible.isEmpty ? rootItems : visible
+        let summaryItems: [FileItem]
+        if isShowingContentSearchResults {
+            summaryItems = visible
+        } else {
+            summaryItems = visible.isEmpty ? rootItems : visible
+        }
         let count = summaryItems.count
         let sizeText: String
         if let selected = selectedItem, !selected.isDirectory, let bytes = selected.size {
@@ -1103,6 +1285,13 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         }
         if let contentSearchStatus, contentSearchRunner.isRunning {
             status += " · \(contentSearchStatus)"
+        } else         if filterModeControl.selectedSegment == 1 {
+            let query = currentFilterQuery().trimmingCharacters(in: .whitespacesAndNewlines)
+            if query.isEmpty {
+                status += isArchive ? " · Contents search needs a folder" : " · Type to search inside files"
+            } else if isShowingContentSearchResults, count == 0 {
+                status = "No files contain that text"
+            }
         }
         if let duplicateResultsStatus, isShowingDuplicateResults || duplicateFinder.isRunning {
             status += " · \(duplicateResultsStatus)"
@@ -1173,9 +1362,9 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
 
     private func configureFilterBarAccessibility() {
         filterField.setAccessibilityLabel("Filter")
-        filterField.setAccessibilityHelp("Filter by file name or search inside file contents")
+        filterField.setAccessibilityHelp("Filter by file name, or search inside file contents")
         filterModeControl.setAccessibilityLabel("Filter mode")
-        filterModeControl.setAccessibilityHelp("Choose name filter or content search")
+        filterModeControl.setAccessibilityHelp("Name filters the list by file name. Contents searches inside file text.")
         filterKindPopup.setAccessibilityLabel("Filter by kind")
         filterKindPopup.setAccessibilityRole(.popUpButton)
         filterKindPopup.setAccessibilityHelp("Limit results to images, code, documents, media, or large files")
@@ -1189,7 +1378,31 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         showPreview(nil)
     }
 
+    func controlTextDidChange(_ obj: Notification) {
+        guard obj.object as? NSSearchField === filterField else { return }
+        filterField.refreshQueryDisplay()
+        filterFieldChanged()
+    }
+
+    func controlTextDidEndEditing(_ obj: Notification) {
+        guard obj.object as? NSSearchField === filterField else { return }
+        filterField.refreshQueryDisplay()
+    }
+
+    /// The Dirscope app's search field normally owns the query. In places
+    /// where typing does reach this preview directly, share what was typed
+    /// so the filter uses it instead of the app's empty query.
+    private func publishLocallyTypedQuery() {
+        guard !isApplyingHostQuery else { return }
+        let query = filterField.displayedQuery
+        guard query != PreviewSearchKeyBridge.hostQuery() else { return }
+        PreviewSearchKeyBridge.setHostQuery(query)
+        lastHostQueryGeneration = PreviewSearchKeyBridge.hostQueryGeneration()
+    }
+
     @objc private func filterFieldChanged() {
+        filterField.refreshQueryDisplay()
+        publishLocallyTypedQuery()
         filterDebounceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.applyActiveFilterQuery()
@@ -1198,16 +1411,28 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
+    private func isEditingFilterField() -> Bool {
+        if filterField.currentEditor() != nil { return true }
+        guard let responder = view.window?.firstResponder else { return false }
+        if responder === filterField { return true }
+        if let textView = responder as? NSTextView, textView.isFieldEditor {
+            return true
+        }
+        return false
+    }
+
     @objc private func filterModeChanged() {
         resetSelectionForFilterChange()
         contentSearchRunner.cancel()
         contentSearchStatus = nil
         if filterModeControl.selectedSegment == 0 {
-            filterField.placeholderString = "Search files"
+            filterField.placeholderString = "Search names"
+            filterField.toolTip = "Search names, or switch to Contents to search inside files"
             restoreNameListing()
             applyActiveFilterQuery()
         } else {
             filterField.placeholderString = "Search inside files"
+            filterField.toolTip = "Search inside file contents"
             isShowingContentSearchResults = false
             applyActiveFilterQuery()
         }
@@ -1249,7 +1474,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     }
 
     private func applyActiveFilterQuery() {
-        let query = filterField.stringValue
+        let query = currentFilterQuery()
         if filterModeControl.selectedSegment == 1 {
             runContentSearch(query: query)
             return
@@ -1267,12 +1492,10 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     private func runContentSearch(query: String) {
         contentSearchRunner.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let root = currentURL, !trimmed.isEmpty else {
-            tableView.setRootItems([])
-            collectionView.items = []
-            isShowingContentSearchResults = filterModeControl.selectedSegment == 1
+        guard let root = currentURL, !trimmed.isEmpty, !isArchive else {
+            isShowingContentSearchResults = false
             contentSearchStatus = nil
-            refreshFooter()
+            restoreNameListing()
             return
         }
 
@@ -1298,8 +1521,8 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         contentSearchStatus = nil
         tableView.setRootItems(rootItems)
         collectionView.items = rootItems
-        tableView.setNameFilter(filterField.stringValue)
-        collectionView.setNameFilter(filterField.stringValue)
+        tableView.setNameFilter(currentFilterQuery())
+        collectionView.setNameFilter(currentFilterQuery())
         applySmartFilterToViews()
         refreshFooter()
         syncTableDocumentFrame()
@@ -1308,6 +1531,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     /// Clears name/content filter only — keeps kind/tag unless resetting for a new preview.
     private func clearNameFilter() {
         filterField.stringValue = ""
+        filterField.refreshQueryDisplay()
         filterModeControl.selectedSegment = 0
         isShowingContentSearchResults = false
         contentSearchRunner.cancel()
@@ -1318,7 +1542,11 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     }
 
     private func resetFiltersForNewPreview() {
+        PreviewSearchKeyBridge.setHostQuery("")
+        lastHostQueryGeneration = PreviewSearchKeyBridge.hostQueryGeneration()
         filterField.stringValue = ""
+        filterField.refreshQueryDisplay()
+        filterField.placeholderString = "Search names"
         filterModeControl.selectedSegment = 0
         isShowingContentSearchResults = false
         contentSearchRunner.cancel()
@@ -1326,6 +1554,20 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         tableView.setNameFilter("")
         collectionView.setNameFilter("")
         syncSmartFilterFromSettings()
+        updateContentSearchAvailability()
+    }
+
+    private func updateContentSearchAvailability() {
+        let enabled = !isArchive
+        filterModeControl.setEnabled(enabled, forSegment: 1)
+        filterModeControl.setToolTip(
+            enabled ? "Search inside file contents" : "Contents search works in folders on disk",
+            forSegment: 1
+        )
+        if !enabled, filterModeControl.selectedSegment == 1 {
+            filterModeControl.selectedSegment = 0
+            filterField.placeholderString = "Search names"
+        }
     }
 
     private func rebuildTagFilterPopup(tags: [String]) {
@@ -1752,6 +1994,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     private func switchViewMode(_ mode: PreviewViewMode) {
         let isList = mode == .list
         tableScrollView.isHidden = !isList
+        columnHeader.isHidden = !isList
         collectionView.isHidden = isList
         refreshFooter()
         focusFileList()
@@ -1761,6 +2004,7 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
         let showContent = !itemsEmpty
         let isList = PreviewSettings.viewMode == .list
         tableScrollView.isHidden = !showContent || !isList
+        columnHeader.isHidden = !showContent || !isList
         collectionView.isHidden = !showContent || isList
         paneSeparator.isHidden = !showContent
         previewPane.isHidden = !showContent
@@ -1926,6 +2170,10 @@ final class PreviewViewController: NSViewController, QLPreviewingController, QLP
     }
 
     deinit {
+        endSearchKeyForwarding()
+        if let searchKeyObserver {
+            PreviewSearchKeyBridge.removeObserver(searchKeyObserver)
+        }
         removeKeyMonitor()
         removeArchiveDoubleClickGuard()
         contentSearchRunner.cancel()
@@ -1995,6 +2243,155 @@ private final class PaneDividerView: NSView {
     override func mouseUp(with event: NSEvent) {
         onDragEnded?()
     }
+}
+
+private final class PreviewFilterBarView: NSView {}
+
+/// Quick Look often fails to composite NSSearchField's live field editor.
+/// Typed text is rasterized into an image so the query stays visible.
+private final class PreviewSearchField: NSSearchField {
+    private let queryCanvas = ClickThroughImageView()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        configureCanvas()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureCanvas()
+    }
+
+    var displayedQuery: String {
+        if let editor = currentEditor() {
+            return editor.string
+        }
+        return super.stringValue
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        queryCanvas.removeFromSuperview()
+        if let superview {
+            superview.addSubview(queryCanvas, positioned: .above, relativeTo: self)
+        }
+        refreshQueryDisplay()
+    }
+
+    override func removeFromSuperview() {
+        queryCanvas.removeFromSuperview()
+        super.removeFromSuperview()
+    }
+
+    override func layout() {
+        super.layout()
+        refreshQueryDisplay()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        PreviewSearchKeyBridge.requestSearchFocus()
+        window?.makeFirstResponder(self)
+        super.mouseDown(with: event)
+        refreshQueryDisplay()
+    }
+
+    override func textDidChange(_ notification: Notification) {
+        super.textDidChange(notification)
+        refreshQueryDisplay()
+    }
+
+    override var stringValue: String {
+        get { super.stringValue }
+        set {
+            super.stringValue = newValue
+            refreshQueryDisplay()
+        }
+    }
+
+    func refreshQueryDisplay() {
+        let query = displayedQuery
+        if query.isEmpty {
+            if textColor != .labelColor { textColor = .labelColor }
+            queryCanvas.image = nil
+            queryCanvas.isHidden = true
+            return
+        }
+
+        if textColor != .clear { textColor = .clear }
+
+        let textRect = (cell as? NSSearchFieldCell)?.searchTextRect(forBounds: bounds)
+            ?? bounds.insetBy(dx: 28, dy: 3)
+        let localRect = NSRect(
+            x: textRect.minX,
+            y: textRect.minY,
+            width: max(textRect.width, 8),
+            height: max(textRect.height, 8)
+        )
+        let canvasFrame = superview?.convert(localRect, from: self) ?? localRect
+        queryCanvas.frame = canvasFrame
+        queryCanvas.image = Self.rasterizedQuery(query, size: localRect.size, appearance: effectiveAppearance)
+        queryCanvas.isHidden = false
+        queryCanvas.needsDisplay = true
+    }
+
+    private func configureCanvas() {
+        queryCanvas.imageScaling = .scaleNone
+        queryCanvas.imageAlignment = .alignLeft
+        queryCanvas.imageFrameStyle = .none
+        queryCanvas.isHidden = true
+    }
+
+    private static func rasterizedQuery(_ text: String, size: NSSize, appearance: NSAppearance) -> NSImage {
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let pixelsWide = max(Int((size.width * scale).rounded(.up)), 1)
+        let pixelsHigh = max(Int((size.height * scale).rounded(.up)), 1)
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelsWide,
+            pixelsHigh: pixelsHigh,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return NSImage(size: size)
+        }
+        rep.size = size
+
+        var textColor = NSColor.labelColor
+        appearance.performAsCurrentDrawingAppearance {
+            textColor = NSColor.labelColor
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        if let context = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = context
+            context.imageInterpolation = .high
+            NSColor.clear.setFill()
+            NSRect(origin: .zero, size: size).fill()
+
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 13),
+                .foregroundColor: textColor
+            ]
+            let drawn = NSAttributedString(string: text, attributes: attributes)
+            let textSize = drawn.size()
+            let y = max((size.height - textSize.height) / 2, 0)
+            drawn.draw(at: NSPoint(x: 0, y: y))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        let image = NSImage(size: size)
+        image.addRepresentation(rep)
+        return image
+    }
+}
+
+private final class ClickThroughImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 private final class PreviewRootView: NSView {

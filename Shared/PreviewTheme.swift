@@ -124,6 +124,9 @@ enum PreviewTheme {
         scrollView.drawsBackground = false
         scrollView.borderType = .noBorder
         scrollView.contentView.drawsBackground = false
+        // Default NSScrollView clipping is off, which lets rows paint into the toolbar after scrolling.
+        scrollView.clipsToBounds = true
+        scrollView.contentView.clipsToBounds = true
     }
 
     /// Fills a view with `windowBackgroundColor`, refreshing when light/dark mode changes.

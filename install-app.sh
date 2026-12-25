@@ -192,6 +192,14 @@ PLIST
   "${HELPER_BIN}" -registerLoginItem >/dev/null 2>&1 || true
 fi
 
+# Keep a single on-disk Dirscope. The Release build is only a staging copy;
+# Finder and Spotlight otherwise list both it and /Applications/Dirscope.app.
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -d "${SOURCE_APP}" ]]; then
+  "${LSREGISTER}" -u "${SOURCE_APP}" >/dev/null 2>&1 || true
+  rm -rf "${SOURCE_APP}"
+fi
+
 if $OPEN_APP; then
   echo "Done. Opening Dirscope..."
   open "$DEST_APP"

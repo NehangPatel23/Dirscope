@@ -20,6 +20,12 @@ struct QuickLookPageView: View {
                     showsDivider: true
                 )
                 SettingsBlock(
+                    title: "Name and Contents",
+                    message: "Name filters the list by file name. Contents searches inside file text in the folder.",
+                    systemImage: "magnifyingglass",
+                    showsDivider: true
+                )
+                SettingsBlock(
                     title: "Columns",
                     message: "Click a column heading to sort. Right-click a heading to show or hide fields such as size, type, and dates.",
                     systemImage: "tablecells",

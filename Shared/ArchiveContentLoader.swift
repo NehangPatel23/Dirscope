@@ -96,6 +96,29 @@ enum ArchiveContentLoader {
         return PartialListingStore.makePage(fullListing: items, context: context)
     }
 
+    /// Whether any file below a folder entry satisfies `matches`. Reads the same listing the tree uses.
+    static func containsFile(
+        in archiveURL: URL,
+        under relativePath: String,
+        where matches: (FileItem) -> Bool
+    ) -> Bool {
+        let prefix = relativePath.hasSuffix("/") ? relativePath : relativePath + "/"
+        for entry in listArchiveEntries(in: archiveURL) {
+            let path = entry.normalizedPath
+            guard !entry.isDirectory, !path.hasSuffix("/"), path.hasPrefix(prefix) else { continue }
+            let item = makeArchiveItem(
+                archiveURL: archiveURL,
+                name: (path as NSString).lastPathComponent,
+                relativePath: path,
+                isDirectory: false,
+                size: entry.size,
+                modificationDate: entry.modificationDate
+            )
+            if matches(item) { return true }
+        }
+        return false
+    }
+
     static func extractEntryData(from archiveURL: URL, path: String) -> Data? {
         switch archiveFormat(for: archiveURL) {
         case .zip:

@@ -61,6 +61,7 @@ final class ContentSearchRunner {
 
                 guard let values = try? next.resourceValues(forKeys: keys),
                       values.isRegularFile == true else { continue }
+                if Self.isLikelyBinary(next) { continue }
 
                 let matches = await UtilityWorkLimiter.shared.perform {
                     Self.fileContains(needle: needle, in: next)
@@ -89,18 +90,47 @@ final class ContentSearchRunner {
 
     private static let maxReadBytes = 256 * 1024
 
+    private static let binaryExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "tif", "tiff", "bmp", "ico", "icns",
+        "mp4", "mov", "m4v", "avi", "mkv", "webm", "mp3", "m4a", "aac", "wav", "flac", "aiff",
+        "zip", "gz", "tgz", "bz2", "xz", "7z", "rar", "dmg", "iso",
+        "exe", "dll", "dylib", "so", "o", "a", "class", "wasm",
+        "woff", "woff2", "ttf", "otf",
+        "sqlite", "db"
+    ]
+
+    private static func isLikelyBinary(_ url: URL) -> Bool {
+        binaryExtensions.contains(url.pathExtension.lowercased())
+    }
+
     private static func fileContains(needle: String, in url: URL) -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
         let data = (try? handle.read(upToCount: maxReadBytes)) ?? Data()
         guard !data.isEmpty else { return false }
+        if data.contains(0) { return false }
 
-        if let text = String(data: data, encoding: .utf8) {
-            return text.range(of: needle, options: .caseInsensitive) != nil
+        guard let text = decodedText(from: data), looksLikeText(text) else { return false }
+        return text.range(of: needle, options: .caseInsensitive) != nil
+    }
+
+    private static func decodedText(from data: Data) -> String? {
+        if let text = String(data: data, encoding: .utf8) { return text }
+        if let text = String(data: data, encoding: .utf16) { return text }
+        return String(data: data, encoding: .isoLatin1)
+    }
+
+    private static func looksLikeText(_ text: String) -> Bool {
+        var checked = 0
+        var control = 0
+        for scalar in text.unicodeScalars {
+            if checked >= 2_048 { break }
+            checked += 1
+            if scalar.value < 0x09 || (scalar.value > 0x0D && scalar.value < 0x20) {
+                control += 1
+            }
         }
-        if let text = String(data: data, encoding: .isoLatin1) {
-            return text.range(of: needle, options: .caseInsensitive) != nil
-        }
-        return false
+        guard checked > 0 else { return false }
+        return Double(control) / Double(checked) < 0.05
     }
 }

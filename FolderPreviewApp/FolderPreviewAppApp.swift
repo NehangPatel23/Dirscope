@@ -102,6 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ArchiveEntryOpenBridge.processPendingOpenOnLaunch()
         _ = ArchiveDMGMountBridge.processPendingMountIfNeeded()
         _ = ArchiveDMGMountBridge.processPendingDetachIfNeeded()
+        SearchHUDController.shared.start()
         // Zip compress helper runs in the Quick Look / shared extension module; the host
         // reloads pending archive opens via ArchiveEntryOpenBridge above.
     }

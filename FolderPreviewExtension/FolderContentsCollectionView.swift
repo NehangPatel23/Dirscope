@@ -13,6 +13,9 @@ final class FolderContentsCollectionView: NSView, NSCollectionViewDataSource, NS
     private var smartFilter: PreviewSmartFilter = .all
     private var tagFilter: String = ""
     private var duplicateItemIDs: Set<String>?
+    private let folderMatches = FolderMatchIndex()
+    /// Set when folders were left unscanned because the grid was hidden.
+    private var hasUnscannedFolders = false
     private var contextItem: FileItem?
     var contextCopySHA256Action: Selector?
     var contextCompressZipAction: Selector?
@@ -22,6 +25,7 @@ final class FolderContentsCollectionView: NSView, NSCollectionViewDataSource, NS
         set {
             rootListing = newValue
             drillStack = []
+            folderMatches.reset()
             reloadDisplayed()
         }
     }
@@ -49,7 +53,10 @@ final class FolderContentsCollectionView: NSView, NSCollectionViewDataSource, NS
     private var zoomFactor: Double = 1.0
 
     private let scrollView = NSScrollView()
-    private let collectionView = NSCollectionView()
+    private let collectionView = KeyboardCollectionView()
+    var onSearchTyping: ((NSEvent) -> Bool)? {
+        didSet { collectionView.onKeyDown = onSearchTyping }
+    }
     private var gridLayout = NSCollectionViewGridLayout()
 
     override init(frame frameRect: NSRect) {
@@ -64,6 +71,7 @@ final class FolderContentsCollectionView: NSView, NSCollectionViewDataSource, NS
 
     private func setup() {
         translatesAutoresizingMaskIntoConstraints = false
+        clipsToBounds = true
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         PreviewTheme.applyRoundedScrollStyle(scrollView)
         scrollView.hasVerticalScroller = true
@@ -85,6 +93,9 @@ final class FolderContentsCollectionView: NSView, NSCollectionViewDataSource, NS
 
         scrollView.documentView = collectionView
         addSubview(scrollView)
+        folderMatches.onFoldersRuledOut = { [weak self] in
+            self?.reloadKeepingSelection()
+        }
 
         NSLayoutConstraint.activate([
             scrollView.topAnchor.constraint(equalTo: topAnchor),
@@ -108,11 +119,13 @@ final class FolderContentsCollectionView: NSView, NSCollectionViewDataSource, NS
 
     func setSmartFilter(_ filter: PreviewSmartFilter) {
         smartFilter = filter
+        folderMatches.setFilters(smartFilter: smartFilter, tagFilter: tagFilter)
         reloadDisplayed()
     }
 
     func setTagFilter(_ filter: String) {
         tagFilter = filter
+        folderMatches.setFilters(smartFilter: smartFilter, tagFilter: tagFilter)
         reloadDisplayed()
     }
 
@@ -178,16 +191,40 @@ final class FolderContentsCollectionView: NSView, NSCollectionViewDataSource, NS
 
     private func reloadDisplayed() {
         let source = currentListing()
+        // Scans wait until the grid is on screen; the list runs its own while the grid is hidden.
+        let canScan = !isHiddenOrHasHiddenAncestor
+        hasUnscannedFolders = false
         displayedItems = source.filter { item in
             if let duplicateItemIDs {
                 return duplicateItemIDs.contains(item.id)
             }
-            guard smartFilter.matches(item) else { return false }
-            guard TagFilter.matches(item, filter: tagFilter) else { return false }
+            if !(smartFilter.matches(item) && TagFilter.matches(item, filter: tagFilter)) {
+                // A folder stays while it holds a match, and until its scan says it does not.
+                guard item.isDirectory else { return false }
+                let holdsMatch = folderMatches.holdsMatch(item, queueScan: canScan)
+                if holdsMatch == nil, !canScan { hasUnscannedFolders = true }
+                guard holdsMatch ?? true else { return false }
+            }
             guard !nameFilter.isEmpty else { return true }
             return item.name.range(of: nameFilter, options: [.caseInsensitive, .diacriticInsensitive]) != nil
         }
         collectionView.reloadData()
+        folderMatches.scanPending()
+    }
+
+    /// Reloads outside a user action, keeping the same items selected.
+    private func reloadKeepingSelection() {
+        let selectedIDs = Set(selectedItems.map(\.id))
+        reloadDisplayed()
+        guard !selectedIDs.isEmpty else { return }
+        let kept = displayedItems.indices.filter { selectedIDs.contains(displayedItems[$0].id) }
+        collectionView.selectionIndexPaths = Set(kept.map { IndexPath(item: $0, section: 0) })
+        if kept.count != selectedIDs.count { notifySelectionChanged() }
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        if hasUnscannedFolders { reloadKeepingSelection() }
     }
 
     private func updateLayout() {
@@ -582,5 +619,14 @@ final class FolderIconItem: NSCollectionViewItem {
                 : NSColor.clear.cgColor
             view.layer?.cornerRadius = PreviewTheme.cornerRadius
         }
+    }
+}
+
+private final class KeyboardCollectionView: NSCollectionView {
+    var onKeyDown: ((NSEvent) -> Bool)?
+
+    override func keyDown(with event: NSEvent) {
+        if onKeyDown?(event) == true { return }
+        super.keyDown(with: event)
     }
 }

@@ -108,6 +108,9 @@
 		A10000000000000000000089 /* EnvSecretsRedactor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000089 /* EnvSecretsRedactor.swift */; };
 		B10000000000000000000089 /* EnvSecretsRedactor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000089 /* EnvSecretsRedactor.swift */; };
 		A10000000000000000000090 /* FolderCompareEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000090 /* FolderCompareEngine.swift */; };
+		A10000000000000000000092 /* PreviewSearchKeyBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000092 /* PreviewSearchKeyBridge.swift */; };
+		B10000000000000000000092 /* PreviewSearchKeyBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000092 /* PreviewSearchKeyBridge.swift */; };
+		A10000000000000000000094 /* SearchHUD.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000094 /* SearchHUD.swift */; };
 		B10000000000000000000091 /* libsqlite3.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = B20000000000000000000091 /* libsqlite3.tbd */; };
 		B10000000000000000000006 /* FolderPreviewExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B30000000000000000000001 /* FolderPreviewExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
@@ -221,6 +224,8 @@
 		B20000000000000000000088 /* PlistPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlistPreview.swift; sourceTree = "<group>"; };
 		B20000000000000000000089 /* EnvSecretsRedactor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EnvSecretsRedactor.swift; sourceTree = "<group>"; };
 		A20000000000000000000090 /* FolderCompareEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderCompareEngine.swift; sourceTree = "<group>"; };
+		A20000000000000000000094 /* SearchHUD.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchHUD.swift; sourceTree = "<group>"; };
+		B20000000000000000000092 /* PreviewSearchKeyBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewSearchKeyBridge.swift; sourceTree = "<group>"; };
 		B20000000000000000000091 /* libsqlite3.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libsqlite3.tbd; path = usr/lib/libsqlite3.tbd; sourceTree = SDKROOT; };
 		B20000000000000000000013 /* FolderContentsCollectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderContentsCollectionView.swift; sourceTree = "<group>"; };
 		B20000000000000000000014 /* PreviewTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewTheme.swift; sourceTree = "<group>"; };
@@ -282,6 +287,7 @@
 				A20000000000000000000034 /* AboutPageView.swift */,
 				A20000000000000000000036 /* LibraryPageView.swift */,
 				A20000000000000000000090 /* FolderCompareEngine.swift */,
+				A20000000000000000000094 /* SearchHUD.swift */,
 				A20000000000000000000056 /* DiagnosticsExporter.swift */,
 				A20000000000000000000057 /* DirscopeMenuBarExtra.swift */,
 				A50000000000000000000010 /* Settings */,
@@ -342,6 +348,7 @@
 				B20000000000000000000029 /* ArchiveSandboxAccess.swift */,
 				B20000000000000000000008 /* PreviewSettings.swift */,
 				B20000000000000000000027 /* SharedPreferencesStore.swift */,
+				B20000000000000000000092 /* PreviewSearchKeyBridge.swift */,
 				B20000000000000000000009 /* PreviewColumn.swift */,
 				B20000000000000000000060 /* PreviewSmartFilter.swift */,
 				B20000000000000000000014 /* PreviewTheme.swift */,
@@ -534,6 +541,8 @@
 				A10000000000000000000088 /* PlistPreview.swift in Sources */,
 				A10000000000000000000089 /* EnvSecretsRedactor.swift in Sources */,
 				A10000000000000000000090 /* FolderCompareEngine.swift in Sources */,
+				A10000000000000000000092 /* PreviewSearchKeyBridge.swift in Sources */,
+				A10000000000000000000094 /* SearchHUD.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -568,6 +577,7 @@
 				B1000000000000000000001B /* ArchiveSandboxAccess.swift in Sources */,
 				B1000000000000000000000B /* PreviewSettings.swift in Sources */,
 				B10000000000000000000019 /* SharedPreferencesStore.swift in Sources */,
+				B10000000000000000000092 /* PreviewSearchKeyBridge.swift in Sources */,
 				B1000000000000000000001D /* ArchiveEntryOpenBridge.swift in Sources */,
 				B10000000000000000000054 /* ArchiveDMGMountBridge.swift in Sources */,
 				B10000000000000000000055 /* FileItemDragSupport.swift in Sources */,
@@ -740,7 +750,7 @@
 				CODE_SIGN_ENTITLEMENTS = FolderPreviewApp/FolderPreviewApp.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1.1.5;
+				CURRENT_PROJECT_VERSION = 1.1.6;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -753,7 +763,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.1.5;
+				MARKETING_VERSION = 1.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = com.folderpreview.app;
 				PRODUCT_NAME = Dirscope;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -769,7 +779,7 @@
 				CODE_SIGN_ENTITLEMENTS = FolderPreviewApp/FolderPreviewApp.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 1.1.5;
+				CURRENT_PROJECT_VERSION = 1.1.6;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -782,7 +792,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 1.1.5;
+				MARKETING_VERSION = 1.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = com.folderpreview.app;
 				PRODUCT_NAME = Dirscope;
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -795,7 +805,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = FolderPreviewExtension/FolderPreviewExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1.1.5;
+				CURRENT_PROJECT_VERSION = 1.1.6;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -805,7 +815,7 @@
 					"@executable_path/../Frameworks",
 					"@executable_path/../../../../Frameworks",
 				);
-				MARKETING_VERSION = 1.1.5;
+				MARKETING_VERSION = 1.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = com.folderpreview.app.preview;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -819,7 +829,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = FolderPreviewExtension/FolderPreviewExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1.1.5;
+				CURRENT_PROJECT_VERSION = 1.1.6;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -829,7 +839,7 @@
 					"@executable_path/../Frameworks",
 					"@executable_path/../../../../Frameworks",
 				);
-				MARKETING_VERSION = 1.1.5;
+				MARKETING_VERSION = 1.1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = com.folderpreview.app.preview;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;

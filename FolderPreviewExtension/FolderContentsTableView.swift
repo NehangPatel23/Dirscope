@@ -39,7 +39,9 @@ final class FolderContentsTableView: NSTableView {
         didSet { applyStyle() }
     }
 
+    var onSearchTyping: ((NSEvent) -> Bool)?
     var onSortColumn: ((PreviewColumn) -> Void)?
+    var onColumnLayoutChanged: (() -> Void)?
     var onRowCountChanged: ((Int) -> Void)?
     var onItemSelected: ((FileItem?) -> Void)?
     var onItemsSelected: (([FileItem]) -> Void)?
@@ -54,7 +56,6 @@ final class FolderContentsTableView: NSTableView {
     var contextFindDuplicatesAction: Selector?
     private var listingGenerationProvider: (() -> Int)?
 
-    private let header = PreviewTableHeaderView()
     private var expansionToken = UUID()
     private var pendingExpansions: [String: UUID] = [:]
     private var hoveredRow = -1
@@ -230,6 +231,7 @@ final class FolderContentsTableView: NSTableView {
 
         updateSortIndicators()
         reloadData()
+        onColumnLayoutChanged?()
     }
 
     func updateSortIndicators() {
@@ -250,6 +252,7 @@ final class FolderContentsTableView: NSTableView {
                 setIndicatorImage(nil, in: tableColumn)
             }
         }
+        onColumnLayoutChanged?()
     }
 
     func makeColumnMenu() -> NSMenu {
@@ -300,10 +303,13 @@ final class FolderContentsTableView: NSTableView {
         reloadColumnLayout()
     }
 
+    func columnMenu() -> NSMenu {
+        makeColumnMenu()
+    }
+
     private func configure() {
-        headerView = header
-        header.frame.size.height = 28
-        header.columnMenuProvider = { [weak self] in self?.makeColumnMenu() }
+        // Keep column titles outside the scroll view; see PreviewDetachedColumnHeaderView.
+        headerView = nil
 
         style = .plain
         allowsMultipleSelection = true
@@ -311,7 +317,6 @@ final class FolderContentsTableView: NSTableView {
         gridStyleMask = []
         intercellSpacing = NSSize(width: 10, height: 1)
         backgroundColor = .clear
-        headerView?.wantsLayer = true
         columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         allowsColumnReordering = false
         allowsColumnResizing = true
@@ -322,8 +327,22 @@ final class FolderContentsTableView: NSTableView {
         target = self
         doubleAction = #selector(handleDoubleClick(_:))
         registerForDraggedTypes(FileItemDragSupport.draggedTypes)
+        treeModel.onFoldersRuledOut = { [weak self] in
+            self?.dropRuledOutFolders()
+        }
         reloadColumnLayout()
         applyStyle()
+    }
+
+    /// Removes folders a background scan ruled out, keeping the same items selected.
+    /// Changing the selected rows reports the new selection through the delegate.
+    private func dropRuledOutFolders() {
+        let selectedIDs = Set(selectedItems.map(\.id))
+        treeModel.dropRuledOutFolders()
+        reloadAfterTreeChange()
+        guard !selectedIDs.isEmpty else { return }
+        let rows = treeModel.displayRows.indices.filter { selectedIDs.contains(treeModel.displayRows[$0].item.id) }
+        selectRowIndexes(IndexSet(rows), byExtendingSelection: false)
     }
 
     @objc private func handleDoubleClick(_ sender: Any?) {
@@ -521,6 +540,10 @@ final class FolderContentsTableView: NSTableView {
         case 125:
             moveSelection(vertically: 1, extending: extend)
         default:
+            if onSearchTyping?(event) == true { return }
+            if let characters = event.charactersIgnoringModifiers, characters.count == 1 {
+                return
+            }
             super.keyDown(with: event)
         }
     }

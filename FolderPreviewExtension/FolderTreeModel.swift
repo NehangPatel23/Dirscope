@@ -18,13 +18,26 @@ final class FolderTreeModel {
     private var smartFilter: PreviewSmartFilter = .all
     private var tagFilter: String = ""
     private var duplicateItemIDs: Set<String>?
+    private let folderMatches = FolderMatchIndex()
+
+    /// Called on the main thread when a background scan finds folders with nothing the kind or
+    /// tag filter shows. `displayRows` still lists them until `dropRuledOutFolders()` is called.
+    var onFoldersRuledOut: (() -> Void)? {
+        get { folderMatches.onFoldersRuledOut }
+        set { folderMatches.onFoldersRuledOut = newValue }
+    }
 
     private let maxExpandDepth = 7
+
+    func dropRuledOutFolders() {
+        rebuildDisplayRows()
+    }
 
     func setRootItems(_ items: [FileItem]) {
         rootItems = items
         expandedIDs.removeAll()
         childrenByID.removeAll()
+        folderMatches.reset()
         rebuildDisplayRows()
     }
 
@@ -45,12 +58,14 @@ final class FolderTreeModel {
     func setSmartFilter(_ filter: PreviewSmartFilter) {
         guard filter != smartFilter else { return }
         smartFilter = filter
+        folderMatches.setFilters(smartFilter: smartFilter, tagFilter: tagFilter)
         rebuildDisplayRows()
     }
 
     func setTagFilter(_ filter: String) {
         guard filter != tagFilter else { return }
         tagFilter = filter
+        folderMatches.setFilters(smartFilter: smartFilter, tagFilter: tagFilter)
         rebuildDisplayRows()
     }
 
@@ -242,25 +257,57 @@ final class FolderTreeModel {
             return
         }
 
+        let kindOrTagFiltering = folderMatches.isFiltering
+        var containerAnswers: [String: Bool] = [:]
+
         func matchesSmartFilter(_ item: FileItem) -> Bool {
             smartFilter.matches(item) && TagFilter.matches(item, filter: tagFilter)
         }
 
+        /// A folder or archive stays under a kind or tag filter only while it can lead to a match.
+        /// A folder that has not been scanned yet stays until its scan says otherwise.
+        /// Archive files are not scanned, so they count only through contents that are already loaded.
+        func containerHoldsMatch(_ item: FileItem) -> Bool {
+            if let known = containerAnswers[item.id] { return known }
+            let answer: Bool
+            if matchesSmartFilter(item) {
+                answer = true
+            } else if item.isDirectory {
+                answer = folderMatches.holdsMatch(item) ?? true
+            } else {
+                answer = childrenByID[item.id]?.contains { child in
+                    guard !child.isLoadMoreRow else { return false }
+                    return child.isContainer ? containerHoldsMatch(child) : matchesSmartFilter(child)
+                } ?? false
+            }
+            containerAnswers[item.id] = answer
+            return answer
+        }
+
         func matches(_ item: FileItem) -> Bool {
-            guard matchesSmartFilter(item) else { return false }
-            guard !filter.isEmpty else { return true }
-            return item.name.range(of: filter, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            if !filter.isEmpty,
+               item.name.range(of: filter, options: [.caseInsensitive, .diacriticInsensitive]) == nil {
+                return false
+            }
+            if item.isContainer {
+                return !kindOrTagFiltering || containerHoldsMatch(item)
+            }
+            return matchesSmartFilter(item)
         }
 
         func itemOrDescendantMatches(_ item: FileItem) -> Bool {
             if matches(item) { return true }
-            guard item.isContainer, let children = childrenByID[item.id] else { return false }
+            guard !filter.isEmpty, item.isContainer, let children = childrenByID[item.id] else { return false }
             return children.contains { itemOrDescendantMatches($0) }
         }
 
         func appendItems(_ items: [FileItem], depth: Int) {
             for item in items {
-                if !filter.isEmpty && !itemOrDescendantMatches(item) && !item.isLoadMoreRow { continue }
+                if item.isLoadMoreRow {
+                    rows.append(DisplayRow(item: item, depth: depth, isExpanded: false))
+                    continue
+                }
+                guard itemOrDescendantMatches(item) else { continue }
 
                 let expanded = item.isContainer && expandedIDs.contains(item.id)
                 rows.append(DisplayRow(item: item, depth: depth, isExpanded: expanded))
@@ -273,5 +320,6 @@ final class FolderTreeModel {
 
         appendItems(rootItems, depth: 0)
         displayRows = rows
+        folderMatches.scanPending()
     }
 }

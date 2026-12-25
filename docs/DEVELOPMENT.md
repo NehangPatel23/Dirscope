@@ -120,7 +120,8 @@ The script runs these steps in order:
 7. **Sync legacy preferences** from `~/Library/Application Support/Dirscope/Preferences.plist` into the extension container (if present)
 8. **Register** `FolderPreviewExtension.appex` with PlugInKit, fail if the plugin is missing, and **reload Quick Look** (`qlmanage -r`)
 9. **Install LaunchAgent** `com.folderpreview.app.openhelper` → `open -na "Dirscope.app/Contents/Helpers/Dirscope Helper.app" --args -backgroundOpenHelper` at login
-10. **Open the app** (skipped with `--no-open`)
+10. **Remove the DerivedData staging copy** so Finder and Spotlight list only `/Applications/Dirscope.app`
+11. **Open the app** (skipped with `--no-open`)
 
 Fast iteration:
 
@@ -203,11 +204,11 @@ Status and reinstall: **Behaviors → Archive file opens** in the host app (`Arc
 
 ### Quick Look appearance
 
-The file list, right-hand inspect panel, and footer toolbar share semantic window background via `PreviewTheme.applySurfaceBackground`. Layer fills update in `viewDidChangeEffectiveAppearance` so the inspect pane and footer stay in sync with light/dark mode.
+The file list, right-hand inspect panel, and footer toolbar share semantic window background via `PreviewTheme.applySurfaceBackground`. Column titles sit in `PreviewDetachedColumnHeaderView` above the list scroll view. On current macOS, rows otherwise paint into an in-scroll table header after scrolling when the list does not fill the preview height. Layer fills update in `viewDidChangeEffectiveAppearance` so the inspect pane and footer stay in sync with light/dark mode.
 
 The footer shows a **clickable path breadcrumb** (optional), **up / down navigation chevrons**, item count, List/Icons switcher, and zoom slider. Finder keeps arrow keys in the Quick Look panel, so list movement is driven from those chevrons (and from clicks).
 
-Above the list, `PreviewViewController` hosts a **filter field** (name or content search), a **kind** popup (`PreviewSmartFilter`), and expandable tree state in `FolderTreeModel`. Content search (`ContentSearchRunner`) respects **Show hidden files** the same way as folder listing. Switching filter mode, kind, or live settings reloads the root listing without leaving content-search or smart-filter state inconsistent.
+Above the list, `PreviewViewController` hosts a **filter field** (**Name** filters by file name; **Contents** searches inside file text), a **kind** popup (`PreviewSmartFilter`), and expandable tree state in `FolderTreeModel`. The filter field rasterizes the typed query into an `NSImage` because Quick Look often leaves `NSSearchField` field-editor glyphs blank. Finder keeps keyboard focus during Quick Look, so the sandboxed preview cannot receive typing. `SearchHUDController` in the unsandboxed Dirscope app places a real search field over the preview field and writes the query through `PreviewSearchKeyBridge`. Click the field, then type. This does not use a session event tap or **System & App Protection Override**. The background helper launches Dirscope hidden if needed so the overlay can appear without the main window. The overlay floats above other windows, so `SearchHUDController` shows it only while the Quick Look window (Finder's floating preview panel, matched by process, or `qlmanage`) is on the current desktop, contains the published field frame, and has no other app's window in front of the field. Quick Look keeps the extension alive after a preview closes, so the extension's heartbeat alone is not treated as proof that a preview is open. Contents search (`ContentSearchRunner`) respects **Show hidden files** the same way as folder listing. Switching filter mode, kind, or live settings reloads the root listing without leaving content-search or smart-filter state inconsistent. With a kind or tag filter on, a folder stays listed only while something inside it matches. `FolderMatchIndex` scans folders off the main thread (`FolderMatchScanner`, two seconds per folder) and the list and icon grid drop the folders with no match when the answers arrive. A folder whose scan runs out of time or cannot be read stays listed. Archive files are not scanned, so an archive shows under a filter only if it matches itself or its loaded contents do.
 
 **Columns** — optional **Resolution** (pixel dimensions from `FolderContentLoader.imagePixelDimensions` at listing time), **Tags**, **Owner**, **Permissions**, **Symlink**; presets in `PreviewColumn` / `ColumnPreset`.
 
